@@ -2591,10 +2591,11 @@ export async function publishToDoudian(publishInfo = {}) {
       }
     }
 
-    // 填写短标题（导购短标题），抖店要求至少 12 个字符
-    const DOUDIAN_SHORT_TITLE_MIN_LEN = 12;
-    if (shortTitle && [...shortTitle].length >= DOUDIAN_SHORT_TITLE_MIN_LEN) {
-      logger.info(`抖店准备填写短标题: ${shortTitle}`);
+    // 填写短标题（导购短标题）：抖店要求最多 12 个字，1-12 字均可填写。
+    const DOUDIAN_SHORT_TITLE_MAX_LEN = 12;
+    const shortTitleLength = [...shortTitle].length;
+    if (shortTitle && shortTitleLength <= DOUDIAN_SHORT_TITLE_MAX_LEN) {
+      logger.info(`抖店准备填写短标题: ${shortTitle}，长度 ${shortTitleLength}`);
       try {
         const shortTitleInput = page.locator('[dropdownclassname="auto-dropdown-id-导购短标题"]').first();
         await shortTitleInput.waitFor({ timeout: 10000, state: "visible" });
@@ -2606,6 +2607,10 @@ export async function publishToDoudian(publishInfo = {}) {
       } catch (error) {
         logger.warn(`抖店短标题填写失败: ${error?.message || error}`);
       }
+    } else if (shortTitle) {
+      logger.warn(
+        `抖店短标题超过 ${DOUDIAN_SHORT_TITLE_MAX_LEN} 个字，跳过填写: ${shortTitle}，长度 ${shortTitleLength}`,
+      );
     }
 
     let mainImageActionReady = false;
