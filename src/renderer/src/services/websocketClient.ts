@@ -9334,6 +9334,45 @@ registerLocalService({
         };
       }
 
+      // ============ 抖店商机关联（全逻辑与 AI 在客户端主进程执行） ============
+      const DOUDIAN_ACTION_CAPABILITY: Record<string, string> = {
+        doudianProductList: "listProducts",
+        doudianAssociatePlan: "planAssociate",
+        doudianAssociateExecute: "executeAssociate",
+        doudianRunnerStart: "runnerStart",
+        doudianRunnerStop: "runnerStop",
+        doudianRunnerStatus: "runnerStatus",
+        doudianRunnerAuditSync: "runnerAuditSync",
+        doudianLedger: "ledger",
+        doudianBlacklist: "blacklist",
+      };
+      if (DOUDIAN_ACTION_CAPABILITY[action]) {
+        const capName = DOUDIAN_ACTION_CAPABILITY[action];
+        const nativeApi = getNativeApi() as any;
+        if (!nativeApi?.executeCapability) {
+          return {
+            success: false,
+            message: "当前客户端未注入本地能力执行桥接",
+          };
+        }
+        const capRes = await nativeApi.executeCapability(
+          "doudian",
+          capName,
+          command.payload || {},
+        );
+        if (!capRes?.success) {
+          return {
+            success: false,
+            message: capRes?.error || capRes?.message || `执行 ${action} 失败`,
+          };
+        }
+        return {
+          success: true,
+          message: "执行成功",
+          data: capRes.data,
+        };
+      }
+
       // ============ 抖店商机搜索（页面驱动：打开搜索页 → 旁路拦截列表请求） ============
       if (action === "doudianSearchCollect" || action === "doudian-search-collect") {
         const runDoudianSearchCollect = async (): Promise<any> => {

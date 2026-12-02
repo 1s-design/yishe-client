@@ -284,6 +284,7 @@ export default defineConfig({
       videoTemplateAssetsPlugin()
     ],
     build: {
+      lib: { entry: resolve('src/main/index.ts') },
       outDir: mainBuildOutDir,
       minify: false,  // 禁用压缩混淆
       sourcemap: true,  // 生成sourcemap方便调试

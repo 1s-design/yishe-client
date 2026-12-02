@@ -24,6 +24,7 @@ import { startCollectToolSyncLoop } from "./dynamic-tool-surface";
 import { registerShopifyCapabilities } from "./shopify";
 import { registerClientAgentCapabilities } from "./client-agent";
 import { registerImageTransformCapabilities } from "./image-transform";
+import { registerDoudianCapabilities } from "./doudian";
 import { CapabilityRegistry } from "./registry";
 import type { CapabilityResult, RegisteredCapability } from "./types";
 
@@ -62,6 +63,7 @@ export function registerAllCapabilities(): void {
   registerShopifyCapabilities();
   registerClientAgentCapabilities();
   registerImageTransformCapabilities();
+  registerDoudianCapabilities();
 
   // ── 采集引擎 + 采集能力规格表（工具面；实现走 source-bridge → 服务端源定义）──
   registerCollectCapabilities();
