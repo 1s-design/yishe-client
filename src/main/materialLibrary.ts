@@ -69,10 +69,70 @@ export interface MaterialLibraryPayload {
 export interface MaterialLibraryResult {
   ok: boolean;
   msg?: string;
+  /** 命中 phash 查重，图片未上传、未入库 */
+  duplicate?: boolean;
   /** 服务端新建贴纸记录的唯一 ID（uuid） */
   materialId?: string;
   /** 服务端贴纸记录的 URL（COS 直链） */
   materialUrl?: string;
+}
+
+/**
+ * 入库前 phash 查重：命中相同图直接跳过上传，省掉 COS 流量。
+ * 网络/服务端异常时放行——服务端 createMaterial 仍有兜底查重，不阻断采集。
+ */
+async function checkPhashDuplicateOnServer(
+  phash: string,
+): Promise<{ duplicate: boolean; scope?: string; materialId?: string }> {
+  const safe = { duplicate: false } as { duplicate: boolean; scope?: string; materialId?: string };
+  try {
+    const { getTokenValue } = await getServerModule();
+    const token = getTokenValue() || (await getCurrentAccessToken()) || "";
+    const apiBase = (await getBackendApiBase()).replace(/\/+$/, "");
+    const url = new URL(`${apiBase}/crawler/material/check-phash`);
+    const body = JSON.stringify({ phash, includeSticker: true });
+    return await new Promise((resolve) => {
+      const lib = url.protocol === "https:" ? https : http;
+      const req = lib.request(
+        url,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(body),
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          timeout: 10000,
+        },
+        (res) => {
+          let raw = "";
+          res.on("data", (chunk) => (raw += chunk));
+          res.on("end", () => {
+            try {
+              const json = JSON.parse(raw);
+              const d = json && json.data ? json.data : json;
+              resolve({
+                duplicate: !!(d && d.duplicate),
+                scope: d && d.scope,
+                materialId: d && d.materialId,
+              });
+            } catch {
+              resolve(safe);
+            }
+          });
+        },
+      );
+      req.on("timeout", () => {
+        req.destroy();
+        resolve(safe);
+      });
+      req.on("error", () => resolve(safe));
+      req.write(body);
+      req.end();
+    });
+  } catch {
+    return safe;
+  }
 }
 
 /**
@@ -229,6 +289,29 @@ export async function uploadToMaterialLibrary(
 
   const aspectRatio = imgWidth && imgHeight ? Number((imgWidth / imgHeight).toFixed(6)) : null;
 
+  // 1.5 感知哈希提前算：服务端不下载图片算 phash，且必须在上传 COS 前完成查重。
+  // 非图片媒体资源没有宽高，跳过（返回空串，后续照常入库）。
+  let phash = "";
+  if (imgWidth && imgHeight) {
+    phash = await computePhashLocal(localPath, effectiveSuffix);
+  }
+
+  // 1.6 采集入库前 phash 查重：命中相同图直接丢弃，不产生 COS 流量与脏数据。
+  // 只针对采集池入库；sticker/collect_file 走原有语义，避免影响抠图产物与自媒体原料。
+  if (materialTarget === "crawler_material" && phash) {
+    const dup = await checkPhashDuplicateOnServer(phash);
+    if (dup.duplicate) {
+      console.log(
+        `[MaterialLibrary] 跳过重复图: phash=${phash}, 命中=${dup.scope}:${dup.materialId}, file=${fileName}`,
+      );
+      return {
+        ok: false,
+        duplicate: true,
+        msg: `图片已存在（${dup.scope || "素材库"}），跳过采集`,
+      };
+    }
+  }
+
   // 2. 校验通过后，上传 COS
   const cosKey = await generateCosKey({ category, filename: fileName });
   console.log(`[MaterialLibrary] 开始上传 COS: cosKey=${cosKey}`);
@@ -253,15 +336,7 @@ export async function uploadToMaterialLibrary(
     const clean4ByteEmoji = (s: any) =>
       typeof s === "string" ? s.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, "").trim() : s;
 
-    // 感知哈希本地计算（服务端不下载图片算 phash）。非图片媒体资源没有宽高，跳过。
-    let phash = "";
-    if (imgWidth && imgHeight) {
-      try {
-        phash = await computePhashLocal(localPath, effectiveSuffix);
-      } catch {
-        phash = "";
-      }
-    }
+    // phash 已在上传前算好（见步骤 1.5），这里直接复用。
 
     const name = (
       clean4ByteEmoji(payload?.name) ||

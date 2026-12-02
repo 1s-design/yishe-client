@@ -6118,6 +6118,24 @@ function buildPsdTestExportDir(workspaceDir: string) {
   return normalizedWorkspaceDir ? `${normalizedWorkspaceDir}\\psd-test` : "";
 }
 
+// 图片存储方式由管理端写入套图 meta，客户端只按该任务配置执行，默认沿用 COS。
+function resolvePsdSetImageStorageMode(meta: unknown): "cos" | "local" {
+  let parsed = meta;
+  if (typeof parsed === "string") {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return "cos";
+    }
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return "cos";
+  }
+  return (parsed as { imageStorageMode?: unknown }).imageStorageMode === "local"
+    ? "local"
+    : "cos";
+}
+
 function writePsdSetFileLog(
   level: "info" | "warn" | "error",
   message: string,
@@ -6280,6 +6298,7 @@ async function syncPsdSetProductionStatus(event: {
   progress?: number;
   total?: number;
   images?: string[];
+  imageStorageMode?: "cos" | "local";
   dispatchToken?: string | null;
   profileId?: string | null;
   logs?: Array<{
@@ -6305,6 +6324,7 @@ async function syncPsdSetProductionStatus(event: {
     progress: event.progress,
     total: event.total,
     images: Array.isArray(event.images) ? event.images : undefined,
+    imageStorageMode: event.imageStorageMode,
     dispatchToken: dispatchToken || undefined,
     profileId: profileId || undefined,
     clientId: identity.clientId,
@@ -7116,9 +7136,14 @@ async function handlePsdSetProduction(
       message: "正在处理PSD文件...",
     });
 
-    // 获取工作目录用于导出
+    // 获取工作目录用于导出；本地图片模式直接复用该目录下的 psd-test，不新增配置
     const workspaceDir = await (window.api as any).getWorkspaceDirectory();
     const psdTestExportDir = buildPsdTestExportDir(workspaceDir);
+    const storageMode = resolvePsdSetImageStorageMode((psdSet as any)?.meta);
+    const useLocalImageStorage = storageMode === "local";
+    if (useLocalImageStorage && !psdTestExportDir) {
+      throw new Error("本地图片模式需要先在客户端设置工作目录");
+    }
 
     // 配置优先级：套图的 stickerPsdSetConfig > PSD模板的 psdTemplateConfig > 默认配置
     let rawStickerPsdSetConfig = psdSet.stickerPsdSetConfig;
@@ -7291,9 +7316,11 @@ async function handlePsdSetProduction(
         // psd_path: config.psd_path && config.psd_path.trim() ? normalizeWindowsPath(config.psd_path) : psdLocalPath,
         psd_path: psdLocalPath,
         export_dir:
-          config.export_dir && config.export_dir.trim()
-            ? config.export_dir
-            : psdTestExportDir,
+          useLocalImageStorage
+            ? psdTestExportDir
+            : config.export_dir && config.export_dir.trim()
+              ? config.export_dir
+              : psdTestExportDir,
         smart_objects: smartObjects,
       };
 
@@ -7634,23 +7661,32 @@ async function handlePsdSetProduction(
       successfulCount: successfulFiles.length,
     });
 
-    // 4. 上传生成的图片到COS（支持多文件）
+    // 4. 上传 COS 或保留本地路径（本地模式复用客户端工作目录）
+    const storageStepMessage = useLocalImageStorage
+      ? `正在保存 ${successfulFiles.length} 个图片到本机工作目录...`
+      : `正在上传 ${successfulFiles.length} 个图片到云存储...`;
     emitter.emit("psdSetProgress", {
       psdSetId,
-      step: "步骤 4/5: 上传图片",
-      message: `正在上传 ${successfulFiles.length} 个图片到云存储...`,
+      step: "步骤 4/5: 保存图片",
+      message: storageStepMessage,
       progress: 4,
       total: 5,
     });
-    addProductionLog("上传成图", `开始上传 ${successfulFiles.length} 个生成图片到云存储`);
+    addProductionLog(
+      "保存成图",
+      useLocalImageStorage
+        ? `开始保存 ${successfulFiles.length} 个生成图片到本机工作目录`
+        : `开始上传 ${successfulFiles.length} 个生成图片到云存储`,
+    );
     await syncPsdSetProductionStatus({
       psdSetId,
       status: "processing",
-      message: "正在上传生成的图片",
+      message: useLocalImageStorage ? "正在保存生成的图片到本机" : "正在上传生成的图片",
       progress: 4,
       total: 5,
       dispatchToken: normalizedDispatchToken,
       logs: productionLogs,
+      imageStorageMode: storageMode,
     });
     emitPsAutomationStatus({
       currentPsSetId: psdSetId,
@@ -7661,7 +7697,9 @@ async function handlePsdSetProduction(
     });
     emitter.emit("log", {
       level: "info",
-      message: `[psd-set] 正在上传 ${successfulFiles.length} 个图片到COS...`,
+      message: useLocalImageStorage
+        ? `[psd-set] 正在保存 ${successfulFiles.length} 个图片到本机工作目录...`
+        : `[psd-set] 正在上传 ${successfulFiles.length} 个图片到COS...`,
     });
     psdSetConsoleDebug("production.upload.begin", {
       psdSetId,
@@ -7674,8 +7712,10 @@ async function handlePsdSetProduction(
     });
     emitter.emit("toast", {
       color: "info",
-      icon: "mdi-cloud-upload",
-      message: `正在上传 ${successfulFiles.length} 个图片...`,
+      icon: useLocalImageStorage ? "mdi-folder" : "mdi-cloud-upload",
+      message: useLocalImageStorage
+        ? `正在保存 ${successfulFiles.length} 个本地图片...`
+        : `正在上传 ${successfulFiles.length} 个图片...`,
     });
 
     // 批量上传所有文件到COS
@@ -7683,6 +7723,39 @@ async function handlePsdSetProduction(
     const uploadedImageUrls: string[] = [];
     const uploadErrors: string[] = [];
 
+    if (useLocalImageStorage) {
+      for (let i = 0; i < successfulFiles.length; i++) {
+        const file = successfulFiles[i];
+        const localPath = normalizeWindowsPath(String(file.export_path || "").trim());
+        if (!localPath) {
+          uploadErrors.push(`第 ${i + 1} 个文件缺少导出路径`);
+          continue;
+        }
+        try {
+          const checkResult =
+            typeof (window.api as any)?.checkLocalFileExists === "function"
+              ? await (window.api as any).checkLocalFileExists(localPath)
+              : null;
+          if (checkResult && (!checkResult.exists || !checkResult.isFile)) {
+            throw new Error(checkResult.message || "本地图片文件不存在");
+          }
+          uploadedImageUrls.push(localPath);
+          psdSetConsoleDebug("production.local-file.saved", {
+            psdSetId,
+            index: i + 1,
+            localPath,
+          });
+          emitter.emit("log", {
+            level: "info",
+            message: `[psd-set] 第 ${i + 1}/${successfulFiles.length} 个图片已保存到本机: ${localPath}`,
+          });
+        } catch (error: any) {
+          const errorMsg = `保存第 ${i + 1} 个本地图片失败: ${error?.message || String(error)}`;
+          uploadErrors.push(errorMsg);
+          emitter.emit("log", { level: "error", message: `[psd-set] ${errorMsg}` });
+        }
+      }
+    } else {
     for (let i = 0; i < successfulFiles.length; i++) {
       const file = successfulFiles[i];
       if (!file.export_path) continue;
@@ -7774,10 +7847,15 @@ async function handlePsdSetProduction(
         });
       }
     }
+    }
 
-    // 检查是否有成功上传的文件
+    // 检查是否有成功保存/上传的文件
     if (uploadedImageUrls.length === 0) {
-      throw new Error(`所有文件上传COS失败: ${uploadErrors.join("; ")}`);
+      throw new Error(
+        useLocalImageStorage
+          ? `所有本地图片保存失败: ${uploadErrors.join("; ")}`
+          : `所有文件上传COS失败: ${uploadErrors.join("; ")}`,
+      );
     }
 
     // 必须所有生成文件都上传到云端后，才允许进入 completed。
@@ -7787,20 +7865,24 @@ async function handlePsdSetProduction(
         message: `[psd-set] 部分文件上传失败: ${uploadErrors.join("; ")}，已成功上传 ${uploadedImageUrls.length}/${successfulFiles.length} 个文件`,
       });
       throw new Error(
-        `部分文件上传COS失败，已成功上传 ${uploadedImageUrls.length}/${successfulFiles.length} 个文件: ${uploadErrors.join("; ")}`,
+        useLocalImageStorage
+          ? `部分本地图片保存失败，成功 ${uploadedImageUrls.length}/${successfulFiles.length} 个: ${uploadErrors.join("; ")}`
+          : `部分文件上传COS失败，已成功上传 ${uploadedImageUrls.length}/${successfulFiles.length} 个文件: ${uploadErrors.join("; ")}`,
       );
     }
 
     emitter.emit("psdSetProgress", {
       psdSetId,
-      step: "步骤 4/5: 上传图片",
-      message: `已成功上传 ${uploadedImageUrls.length}/${successfulFiles.length} 个图片，正在更新套图信息...`,
+      step: "步骤 4/5: 保存图片",
+      message: useLocalImageStorage
+        ? `已成功保存 ${uploadedImageUrls.length}/${successfulFiles.length} 个本地图片，正在更新套图信息...`
+        : `已成功上传 ${uploadedImageUrls.length}/${successfulFiles.length} 个图片，正在更新套图信息...`,
       progress: 4,
       total: 5,
     });
     emitter.emit("log", {
       level: "info",
-      message: `[psd-set] 图片上传完成，成功: ${uploadedImageUrls.length}/${successfulFiles.length} 个`,
+      message: `[psd-set] 图片${useLocalImageStorage ? "本地保存" : "上传"}完成，成功: ${uploadedImageUrls.length}/${successfulFiles.length} 个`,
     });
     psdSetConsoleDebug("production.upload.done", {
       psdSetId,
@@ -7843,7 +7925,12 @@ async function handlePsdSetProduction(
       dispatchToken: normalizedDispatchToken,
     });
 
-    addProductionLog("制作完成", `套图制作全部完成，已上传 ${updatedImages.length} 张图片到云端`);
+    addProductionLog(
+      "制作完成",
+      useLocalImageStorage
+        ? `套图制作全部完成，已保存 ${updatedImages.length} 张图片到本机`
+        : `套图制作全部完成，已上传 ${updatedImages.length} 张图片到云端`,
+    );
     await syncPsdSetProductionStatus({
       psdSetId,
       status: "completed",
@@ -7851,6 +7938,7 @@ async function handlePsdSetProduction(
       progress: 5,
       total: 5,
       images: updatedImages,
+      imageStorageMode: storageMode,
       dispatchToken: normalizedDispatchToken,
       logs: productionLogs,
     });
@@ -7896,14 +7984,18 @@ async function handlePsdSetProduction(
     emitter.emit("psdSetProgressEnd", {
       psdSetId,
       success: true,
-      message: "套图制作完成！已生成并上传图片",
+      message: useLocalImageStorage
+        ? "套图制作完成！已生成并保存本地图片"
+        : "套图制作完成！已生成并上传图片",
     });
     productionEndMessage = "套图制作完成";
 
     emitter.emit("toast", {
       color: "success",
       icon: "mdi-check-circle",
-      message: `套图制作完成！已生成并上传图片`,
+      message: useLocalImageStorage
+        ? "套图制作完成！已生成并保存本地图片"
+        : "套图制作完成！已生成并上传图片",
     });
   } catch (error: any) {
     const rawErrorMessage = normalizeErrorMessage(error, "制作失败");
