@@ -4,12 +4,14 @@
 
 import {
   appendDoudianLedger,
+  calcThemeOverlapScore,
   extractKeywordsForProducts,
   hasColorConflict,
+  hasSizeConflict,
   isClueBlacklisted,
   isCrossCategoryClue,
   isHardwareBrandNoiseClue,
-  POD_PRINT_THEMES,
+  isOverlyGenericClue,
   readDoudianClueBlacklist,
   readDoudianLedger,
   selectAndRewriteForProduct,
@@ -496,9 +498,11 @@ export async function generateDoudianAssociatePlan(params: {
         const isBrandClue =
           !isNoBrandSentinel && (Number(raw.brandId) > 0 || brandLabel.length > 0);
         if (!includeBrand && isBrandClue) continue;
+        if (isOverlyGenericClue(raw.name)) continue;
         if (isHardwareBrandNoiseClue(raw.name)) continue;
         if (isCrossCategoryClue(product, raw)) continue;
         if (hasColorConflict(product.productTitle, raw.name)) continue;
+        if (hasSizeConflict(product.productTitle, raw.name)) continue;
         if (isClueBlacklisted({ clueId: raw.clueId, name: raw.name }, blacklist)) continue;
 
         seen.set(raw.clueId, {
@@ -517,7 +521,7 @@ export async function generateDoudianAssociatePlan(params: {
         if (product.categoryId && c.thirdCid === product.categoryId) s += 100;
         else if (prodLeafName && c.categoryPath.includes(prodLeafName)) s += 80;
         else if (prodFirstName && c.categoryPath[0] === prodFirstName) s += 30;
-        if (POD_PRINT_THEMES.some((t) => product.productTitle.includes(t) && c.name.includes(t))) s += 90;
+        s += calcThemeOverlapScore(product.productTitle, c.name);
         if (!c.isBrandClue) s += 10;
         if (c.profitNames.length > 0) s += 5;
         return s;

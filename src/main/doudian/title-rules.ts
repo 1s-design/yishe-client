@@ -542,6 +542,67 @@ export function isWordSafeForTitle(productTitle: string, word: string): boolean 
  * 判断商机是否要求了「原标题根本没有的具体主题/人物/IP/人群词」：
  * 只要商机必填词里存在任意一个无法由「原标题已有词 + 纯通用安全词」完整覆盖的词，就判定视觉主体不符。
  */
+/** 纯尺寸/材质/基础通用修饰词：不包含任何具体图案、画风、题材、人群或礼赠场景 */
+const GENERIC_FILLER_TOKENS_DESC = [
+  ...COMMON_CATEGORY_NOUNS,
+  "超大号", "大尺寸", "小尺寸", "加大号", "加长款", "通用款", "台式电脑", "办公用", "天然橡胶",
+  "超大", "加长", "大号", "加大", "小号", "迷你", "mini", "加宽", "加厚", "锁边", "包边",
+  "防水", "防滑", "耐磨", "吸水", "速干", "办公", "电脑", "台式", "桌面", "桌搭", "家用",
+  "通用", "新款", "创意", "个性", "简约", "实用", "高清", "印花", "定制", "高颜值",
+  "柔软", "顺滑", "精细", "橡胶", "网红", "爆款", "长条", "方形", "圆形", "入户", "玄关",
+].sort((a, b) => b.length - a.length);
+
+/** 提取商机名剥离品类词与纯尺寸/基础属性词后的真实卖点/主题词（用于拦截纯泛词商机 & 精准度打分） */
+export function extractClueDistinctiveCore(clueName: string): string {
+  let rem = String(clueName || "").toLowerCase().replace(/[\s\-_/|·,，、。!！?？【】\[\]()（）]+/g, "");
+  for (const tok of GENERIC_FILLER_TOKENS_DESC) {
+    const lt = tok.toLowerCase();
+    if (rem.includes(lt)) {
+      rem = rem.split(lt).join("");
+    }
+  }
+  return rem.trim();
+}
+
+/**
+ * 拦截「过于通用的纯品类/纯尺寸/纯基础属性」商机（如「超大号鼠标垫」「创意加厚超大号鼠标垫」「加厚锁边办公鼠标垫」「防滑地垫」「创意马克杯」）：
+ * 剥离品类和基础属性后不足 2 字，说明没有具体画风/图案/题材/人群/礼赠场景，精准流量价值低，直接过滤。
+ */
+export function isOverlyGenericClue(clueName: string): boolean {
+  return extractClueDistinctiveCore(clueName).length < 2;
+}
+
+/** 动态计算商机卖点核心与商品原标题（含同题材近义词）的重叠度，精准主题商机大幅加权 */
+export function calcThemeOverlapScore(productTitle: string, clueName: string): number {
+  const core = extractClueDistinctiveCore(clueName);
+  if (core.length < 2) return 0;
+  let expandedTitle = String(productTitle || "").toLowerCase();
+  for (const grp of THEME_SYNONYM_GROUPS) {
+    if (grp.some((t) => expandedTitle.includes(t))) {
+      expandedTitle += " " + grp.join(" ");
+    }
+  }
+  if (expandedTitle.includes(core)) return 180;
+  let matchedChars = 0;
+  let i = 0;
+  while (i < core.length) {
+    let hit = 0;
+    for (let len = Math.min(4, core.length - i); len >= 2; len--) {
+      if (expandedTitle.includes(core.slice(i, i + len))) {
+        hit = len;
+        break;
+      }
+    }
+    if (hit > 0) {
+      matchedChars += hit;
+      i += hit;
+    } else {
+      i += 1;
+    }
+  }
+  return matchedChars >= 2 ? 90 + matchedChars * 20 : 0;
+}
+
 export function hasUnmatchedSubjectWord(productTitle: string, requiredWords: string[]): boolean {
   for (const raw of requiredWords || []) {
     if (!isWordSafeForTitle(productTitle, raw)) {
@@ -708,6 +769,7 @@ function evaluateDeterministicPick(
   candidate?: DoudianAssociateCandidate;
 } {
   if (clue.isBrandClue) return { tier: 0, score: -100 };
+  if (isOverlyGenericClue(clue.name)) return { tier: 0, score: -100 };
   if (isHardwareBrandNoiseClue(clue.name)) return { tier: 0, score: -100 };
   if (isCrossCategoryClue(product, clue)) return { tier: 0, score: -100 };
   if (hasColorConflict(product.productTitle, clue.name)) return { tier: 0, score: -100 };
@@ -732,12 +794,12 @@ function evaluateDeterministicPick(
     (product.categoryId && clue.thirdCid === product.categoryId) ||
     (prodLeaf && clue.categoryPath.includes(prodLeaf));
   const sameTopCat = prodFirst && clue.categoryPath[0] === prodFirst;
-  // 印花主题命中加权：商机名与原标题共享具体印花主题词时大幅优先，避免只中泛词
-  const themeHit = POD_PRINT_THEMES.some((t) => orig.includes(t) && clue.name.includes(t));
+  // 动态印花主题/风格重合度加权：精准主题商机（如油画/复古/国风山水/二次元/女生）永远排在前面
+  const themeScore = calcThemeOverlapScore(orig, clue.name);
 
   const baseScore =
     (exactLeafMatch ? 100 : sameTopCat ? 40 : -60) +
-    (themeHit ? 120 : 0) +
+    themeScore +
     clue.profitNames.length * 15 +
     (ledgerSet.has(`${product.productId}:${clue.clueId}`) ? -200 : 0);
 
@@ -941,29 +1003,26 @@ function buildCategoryBroadKeywords(product: { productTitle: string; categoryPat
   const text = `${product.productTitle || ""} ${product.categoryPath || ""}`;
   const title = String(product.productTitle || "");
   const broad: string[] = [];
+  // 不再硬塞「超大号鼠标垫 / 办公鼠标垫 / 创意马克杯」这类纯泛词，只按商品真实画风/题材/人群/场景补精准中粒度词
   if (/鼠标垫|键盘垫|桌垫/.test(text)) {
-    if (/二次元|动漫|漫画/.test(title)) {
-      broad.push("二次元鼠标垫", "二次元键盘垫");
-    } else if (/国风|国潮|水墨|新中式|古风|书法/.test(title)) {
-      broad.push("国潮鼠标垫", "国风鼠标垫");
-    }
-    if (/(小号|小尺寸|迷你|mini|方形)/i.test(title) && !/(加长|超大号|超大|大号|加大)/.test(title)) {
-      broad.push("办公鼠标垫", "创意鼠标垫");
-    } else {
-      broad.push("超大号鼠标垫");
-      if (/(电竞|游戏|二次元|动漫|漫画|机甲|赛博|暗黑|巨龙)/.test(title)) {
-        broad.push("电竞鼠标垫");
-      } else {
-        broad.push("办公鼠标垫");
-      }
-    }
+    if (/二次元|动漫|漫画/.test(title)) broad.push("二次元鼠标垫", "二次元键盘垫");
+    if (/国风|国潮|水墨|新中式|古风|书法|山水/.test(title)) broad.push("国风鼠标垫", "国潮鼠标垫");
+    if (/油画|风景|田园|水彩|古典|莫奈|梵高/.test(title)) broad.push("油画鼠标垫", "复古鼠标垫");
+    if (/文艺|复古|ins|法式|北欧|极简/.test(title)) broad.push("复古鼠标垫", "文艺鼠标垫");
+    if (/可爱|治愈|卡通|萌宠|猫咪|柴犬|水豚|狐狸|小熊|女生|闺蜜/.test(title)) broad.push("可爱鼠标垫", "女生鼠标垫");
+    if (/程序员|速查表|代码|快捷键|极客|码农/.test(title)) broad.push("程序员鼠标垫", "快捷键鼠标垫");
+    if (/电竞|游戏|机甲|赛博|暗黑|巨龙/.test(title)) broad.push("电竞鼠标垫");
   } else if (/马克杯|陶瓷杯|咖啡杯|水杯/.test(text)) {
-    broad.push("生日礼物马克杯", "创意马克杯");
+    if (/二次元|动漫|漫画/.test(title)) broad.push("动漫马克杯", "二次元马克杯");
+    if (/搞笑|搞怪|整蛊|表情包|打工人|摸鱼/.test(title)) broad.push("搞笑马克杯", "搞怪马克杯");
+    if (/女生|闺蜜|生日|礼物|情侣|高颜值|可爱/.test(title)) broad.push("生日礼物马克杯", "女生马克杯");
+    if (/复古|国风|新中式|油画|水墨/.test(title)) broad.push("复古马克杯", "国风马克杯");
   } else if (/硅藻泥地垫|地垫|门垫|脚垫|床边垫/.test(text)) {
-    if (/硅藻泥/.test(title)) broad.push("硅藻泥地垫", "入户门垫");
-    else broad.push("入户门垫", "防滑地垫");
+    if (/新中式|国风|国潮|水墨|山水|青花|牡丹|龙/.test(title)) broad.push("新中式地垫", "国风地垫");
+    if (/复古|法式|波西米亚|油画|花/.test(title)) broad.push("复古地垫", "法式地垫");
+    if (/卡通|可爱|猫咪|恐龙|动漫/.test(title)) broad.push("卡通地垫", "可爱地垫");
   }
-  return broad;
+  return Array.from(new Set(broad));
 }
 
 function enrichProductKeywords(product: DoudianStoreProduct, baseKws: string[]): string[] {
@@ -1064,9 +1123,10 @@ export async function selectAndRewriteForProduct(
     return { picks: [], aiUsed: false, aiSaved: true };
   }
 
-  // 严格过滤外设品牌噪点、跨类目、强颜色错配、尺寸互斥、规格冲突及「原标题不含的具体主体/IP/人群词」（如万兽之王/儿童/美少女）
+  // 严格过滤纯泛词商机、外设品牌噪点、跨类目、强颜色错配、尺寸互斥、规格冲突及「原标题不含的具体主体/IP/人群词」
   const cleanCandidates = candidates.filter(
     (c) =>
+      !isOverlyGenericClue(c.name) &&
       !isHardwareBrandNoiseClue(c.name) &&
       !isCrossCategoryClue(product, c) &&
       !hasColorConflict(product.productTitle, c.name) &&
