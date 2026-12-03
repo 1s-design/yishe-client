@@ -23,7 +23,6 @@ import {
 } from "./opportunity-associate";
 import {
   addDoudianClueBlacklist,
-  extractKeywordsForProducts,
   isClueBlacklisted,
   readDoudianClueBlacklist,
   readDoudianLedger,
@@ -995,28 +994,68 @@ async function runProductScanLoop(): Promise<void> {
         .map(([pid]) => pid),
     );
 
-    // Step 1 → Step 2: 先获取本页商品，再严格按已发布标题生成「productId → 商机搜索词」对应表（整页仅 1 次 AI 调用）
+    // Step 1 → Step 2: 整页一次性批量提词 + 去重搜商机 + 整页批量裁判（全页最多 1~2 次极简 AI 调用，高频缓存复用）
     const pendingPageProducts = pageRes.products.filter(
       (p) => !(cfg.skipAlreadyAssociated && submittedProductIds.has(p.productId)),
     );
-    let pageKwMap: Record<string, string[]> | undefined;
+    const planByProductId = new Map<string, Awaited<ReturnType<typeof generateDoudianAssociatePlan>>["plans"][number]>();
     if (pendingPageProducts.length > 0) {
       try {
-        const pageKwRes = await withTimeout(
-          extractKeywordsForProducts(pendingPageProducts, cfg.aiMode),
-          30_000,
-          `第 ${page} 页生成商品ID→商机词对应表超时`,
+        const pagePlanRes = await withTimeout(
+          generateDoudianAssociatePlan({
+            profileId: cfg.profileId,
+            products: pendingPageProducts,
+            maxCluesPerProduct: Math.min(10, scanMaxCluesPerProduct),
+            includeBrand: cfg.includeBrand,
+            cluesPerKeyword: 20,
+            aiMode: cfg.aiMode,
+          }),
+          150_000,
+          `第 ${page} 页整页批量匹配商机超时`,
         );
-        pageKwMap = pageKwRes.map;
-        if (pageKwRes.aiUsed) state.stats.aiCallsUsed += 1;
-        else if (pageKwRes.aiSaved) state.stats.aiCallsSaved += 1;
-        pushLog("info", `第 ${page} 页已生成「商品ID → 商机词」对应表（${pendingPageProducts.length} 件待匹配）`);
-      } catch (kwErr: any) {
-        pushLog("warn", `第 ${page} 页整页提词异常，已自动退回单品提词：${kwErr?.message || kwErr}`);
+        state.stats.aiCallsUsed += pagePlanRes.aiCallsUsed;
+        state.stats.aiCallsSaved += pagePlanRes.aiCallsSaved;
+        state.stats.cacheHits += pagePlanRes.cacheHits;
+        for (const plan of pagePlanRes.plans) {
+          planByProductId.set(plan.productId, plan);
+        }
+        pushLog(
+          "info",
+          `第 ${page} 页整页匹配完成（${pendingPageProducts.length} 件待处理，搜词 ${pagePlanRes.totalKeywordsSearched} 个，商机 ${pagePlanRes.totalCluesFetched} 个，AI 调用 ${pagePlanRes.aiCallsUsed} 次 / 节省 ${pagePlanRes.aiCallsSaved} 次 / 缓存命中 ${pagePlanRes.cacheHits} 次）`,
+        );
+      } catch (planErr: any) {
+        const errText = String(planErr?.message || planErr || "");
+        const isRisk = /10001010|风控|风险|频繁|验证/.test(errText);
+        state.stats.totalFailed++;
+        state.stats.consecutiveFailures++;
+        consecutiveTransientErrors++;
+        pushLog("error", `第 ${page} 页整页批量匹配异常：${errText}`);
+        saveState();
+        if (state.stats.consecutiveFailures >= cfg.maxConsecutiveFailures) {
+          state.pauseReason = `触发熔断：连续失败 ${state.stats.consecutiveFailures} 次，已自动暂停`;
+          pushLog("error", state.pauseReason);
+          state.stopRequested = true;
+          break;
+        }
+        if (isRisk) {
+          consecutiveTransientErrors = 0;
+          pushLog("warn", "检测到抖店接口频控 (10001010A)，自动冷却 180 秒等待风控解除后再试...");
+          saveState();
+          for (let w = 0; w < 180_000 && !state.stopRequested; w += 5_000) {
+            await sleep(5_000);
+          }
+        } else if (consecutiveTransientErrors >= 3) {
+          consecutiveTransientErrors = 0;
+          pushLog("warn", "逐品模式连续 3 次页面或超时异常，冷却 60 秒后继续...");
+          for (let w = 0; w < 60_000 && !state.stopRequested; w += 5_000) {
+            await sleep(5_000);
+          }
+        }
+        continue;
       }
     }
 
-    // Step 3: 循环遍历对应表，按每个商品的商机词找商机，并将符合条件的多个商机依次关联到该商品
+    // Step 3: 逐件执行本页已匹配好的商机关联提交
     for (const prod of pageRes.products) {
       if (state.stopRequested) break;
       if (cfg.maxItemsPerRun > 0 && state.cursor.processedInCurrentRun >= cfg.maxItemsPerRun) {
@@ -1032,37 +1071,19 @@ async function runProductScanLoop(): Promise<void> {
       state.cursor.processedInCurrentRun++;
       const existingClues = cluesByProd.get(prod.productId) || new Set<number>();
       const remainingSlots = Math.max(1, scanMaxCluesPerProduct - existingClues.size);
+      const prodPlan = planByProductId.get(prod.productId);
+      const extractedKws = prodPlan?.extractedKeywords || [];
+      const validPicks = (prodPlan?.picks || []).filter(
+        (p) => p.validation.ok && !p.alreadyAssociated && !existingClues.has(p.clueId),
+      );
+      if (validPicks.length === 0) {
+        state.stats.totalNoMatch++;
+        pushLog("info", `跳过商品 ${prod.productId}（对应词:${extractedKws.join("/") || "无"}）：无高相关同品类商机`);
+        saveState();
+        continue;
+      }
 
       try {
-        const planRes = await withTimeout(
-          generateDoudianAssociatePlan({
-            profileId: cfg.profileId,
-            products: [prod],
-            maxCluesPerProduct: Math.min(10, remainingSlots),
-            includeBrand: cfg.includeBrand,
-            cluesPerKeyword: 20,
-            aiMode: cfg.aiMode,
-            preExtractedKeywords: pageKwMap,
-          }),
-          90_000,
-          `商品 ${prod.productId} 匹配商机超时`,
-        );
-
-        state.stats.aiCallsUsed += planRes.aiCallsUsed;
-        state.stats.aiCallsSaved += planRes.aiCallsSaved;
-        state.stats.cacheHits += planRes.cacheHits;
-
-        const extractedKws = planRes.plans[0]?.extractedKeywords || [];
-        const validPicks = (planRes.plans[0]?.picks || []).filter(
-          (p) => p.validation.ok && !p.alreadyAssociated && !existingClues.has(p.clueId),
-        );
-        if (validPicks.length === 0) {
-          state.stats.totalNoMatch++;
-          pushLog("info", `跳过商品 ${prod.productId}（对应词:${extractedKws.join("/") || "无"}）：无高相关同品类商机`);
-          saveState();
-          continue;
-        }
-
         let submitted = false;
         let submittedForThisProduct = 0;
         let lastErrMsg = "未知原因";

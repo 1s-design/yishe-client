@@ -150,11 +150,29 @@ export function validateDoudianTitle(
   };
 }
 
+/**
+ * 清洗早期批次遗留在标题头部的跨类目/错配污染前缀（如「线条少女人物显卡支架修仙」「键盘人物显卡支架」），
+ * 还原干净的商品原标题，避免因历史残留词（如鼠标垫标题含「显卡支架」）被抖店机审判定相关性低。
+ */
+const HISTORICAL_POLLUTION_PREFIX_RE =
+  /^(?:线条少女动漫款|线条少女|线条|动漫人物显卡支架|人物显卡支架|显卡支架|修仙动漫周边|修仙周边|修仙|二次元键盘垫|二次元键盘|键盘)+/;
+
+export function sanitizeHistoricalPollutedTitle(rawTitle: string): string {
+  const raw = String(rawTitle || "").trim();
+  if (!raw) return "";
+  // 仅当商品主品类是鼠标垫/桌垫/地垫/马克杯（非真显卡支架/真键盘）时剥离头部污染词
+  if (/(鼠标垫|电脑垫|桌垫|键盘垫|地垫|门垫|脚垫|马克杯|水杯|咖啡杯)/.test(raw)) {
+    const cleaned = raw.replace(HISTORICAL_POLLUTION_PREFIX_RE, "").trim();
+    if (cleaned.length >= 6) return cleaned;
+  }
+  return raw;
+}
+
 export function buildFallbackTitle(
   originalTitle: string,
   requiredWords: string[],
 ): string {
-  const base = String(originalTitle || "").trim();
+  const base = sanitizeHistoricalPollutedTitle(originalTitle);
   // 硬保护：绝不把外设硬件品牌/型号词追加进标题；其余已通过上游类目+规格门禁的商机词均允许追加到末尾
   const appendable = requiredWords
     .map((w) => String(w || "").trim())
@@ -442,13 +460,13 @@ export function hasColorConflict(productTitle: string, clueName: string): boolea
  * 尺寸/形态互斥检测：防止「加长/超大号/大号」鼠标垫被挂到「小尺寸/小号/迷你」商机，或反向错配。
  */
 export function hasSizeConflict(productTitle: string, clueName: string): boolean {
-  const title = String(productTitle || "");
+  const title = sanitizeHistoricalPollutedTitle(productTitle);
   const cname = String(clueName || "");
   // 1) 加长/大号 vs 小号/小尺寸/方形 尺寸形态互斥
   if (/(加长|超大号|超大|大号|加大|大尺寸)/.test(title) && /(小号|小尺寸|迷你|mini|方形)/i.test(cname) && !/(小号|小尺寸|迷你|mini|方形)/i.test(title)) {
     return true;
   }
-  if (/(小号|小尺寸|迷你|mini|方形)/i.test(title) && /(加长|超大号|超大|大号|加大|大尺寸|键盘垫|桌垫)/.test(cname) && !/(加长|超大号|超大|大号|加大|大尺寸)/.test(title)) {
+  if (/(小号|小尺寸|迷你|mini|方形|圆形|护腕|腕垫)/i.test(title) && /(加长|超大号|超大|大号|加大|大尺寸|键盘垫|桌垫|电竞|fps|比赛)/i.test(cname) && !/(加长|超大号|超大|大号|加大|大尺寸)/.test(title)) {
     return true;
   }
   // 2) 非电竞题材（如程序员速查表、古典油画、田园风景、花卉玫瑰等办公/文艺垫）禁止硬挂 FPS/电竞比赛商机
@@ -470,8 +488,8 @@ export const PURE_GENERIC_SAFE_WORDS = new Set([
   "高级", "专用", "柔软", "顺滑", "精细", "包边", "橡胶", "天然橡胶",
   "加长", "加长款", "大号", "超大号", "超大", "加大", "加大号", "大尺寸", "加宽", "加厚", "防滑", "吸水", "速干", "耐磨", "防水", "锁边",
   "女生", "男生", "男女", "学生", "上班族", "打工人", "情侣", "情侣杯",
-  "创意", "个性", "简约", "实用", "高颜值", "文艺", "清新", "护眼", "可爱", "卡通", "复古", "ins", "潮流", "网红", "爆款",
-  "礼物", "送礼", "生日", "生日礼物", "送朋友", "送女生", "送男生", "送闺蜜", "送同事", "搞笑", "搞怪", "整蛊", "早餐",
+  "创意", "个性", "简约", "实用", "高颜值", "ins", "潮流", "网红", "爆款",
+  "礼物", "送礼", "生日", "生日礼物", "送朋友", "送女生", "送男生", "送闺蜜", "送同事", "早餐",
   "通用", "通用款", "新款", "高清", "印花", "定制", "宿舍", "卧室", "客厅",
   "杯子", "水杯", "咖啡杯", "喝水杯", "茶杯", "马克杯", "陶瓷杯",
   "挂毯", "挂布", "背景布", "毛毯", "盖毯", "法兰绒毯", "地毯", "抱枕", "杯垫", "餐垫",
@@ -542,19 +560,60 @@ export function isWordSafeForTitle(productTitle: string, word: string): boolean 
  * 判断商机是否要求了「原标题根本没有的具体主题/人物/IP/人群词」：
  * 只要商机必填词里存在任意一个无法由「原标题已有词 + 纯通用安全词」完整覆盖的词，就判定视觉主体不符。
  */
-/** 纯尺寸/材质/基础通用修饰词：不包含任何具体图案、画风、题材、人群或礼赠场景 */
+/** 从抖店 categoryPath（如「服饰内衣>女装>连衣裙」「电脑办公>鼠标垫」）动态提取真实叶子类目词（全品类通用） */
+export function getLeafCategoryName(categoryPath?: string | string[]): string {
+  const parts = Array.isArray(categoryPath)
+    ? categoryPath.map((s) => String(s || "").trim()).filter(Boolean)
+    : String(categoryPath || "").split(">").map((s) => s.trim()).filter(Boolean);
+  const leaf = parts[parts.length - 1] || "";
+  if (!leaf) return "";
+  const clean = leaf
+    .split(/[\/、]/)
+    .map((s) => s.trim())
+    .find((w) => w.length >= 2 && !w.startsWith("其他"));
+  return clean || leaf;
+}
+
+/**
+ * 全品类通用类目兼容硬门禁（完全基于抖店原生类目 ID 与叶子类目路径，零品类硬编码）：
+ * 只要商品与商机均带类目信息，叶子类目 ID 或叶子类目名必须一致/互相包含，天然杜绝跨类目错配。
+ */
+export function isCategoryCompatible(
+  product: { categoryPath?: string; categoryId?: number },
+  clue: { categoryPath?: string[]; thirdCid?: number },
+): boolean {
+  if (product.categoryId && clue.thirdCid) {
+    if (Number(product.categoryId) === Number(clue.thirdCid)) return true;
+  }
+  const prodLeaf = getLeafCategoryName(product.categoryPath).toLowerCase();
+  const clueLeaf = getLeafCategoryName(clue.categoryPath).toLowerCase();
+  if (prodLeaf && clueLeaf) {
+    if (prodLeaf === clueLeaf || prodLeaf.includes(clueLeaf) || clueLeaf.includes(prodLeaf)) {
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
+
+/** 全行业通用纯尺寸/基础属性/泛形容词（不含任何具体卖点、图案、风格、材质工艺或细分人群） */
 const GENERIC_FILLER_TOKENS_DESC = [
   ...COMMON_CATEGORY_NOUNS,
-  "超大号", "大尺寸", "小尺寸", "加大号", "加长款", "通用款", "台式电脑", "办公用", "天然橡胶",
-  "超大", "加长", "大号", "加大", "小号", "迷你", "mini", "加宽", "加厚", "锁边", "包边",
-  "防水", "防滑", "耐磨", "吸水", "速干", "办公", "电脑", "台式", "桌面", "桌搭", "家用",
-  "通用", "新款", "创意", "个性", "简约", "实用", "高清", "印花", "定制", "高颜值",
-  "柔软", "顺滑", "精细", "橡胶", "网红", "爆款", "长条", "方形", "圆形", "入户", "玄关",
+  "超大号", "大尺寸", "小尺寸", "加大号", "加长款", "通用款", "升级款", "热卖款", "爆款", "网红款",
+  "台式电脑", "办公用", "天然橡胶", "均码", "大码", "小码", "宽松", "修身",
+  "超大", "加长", "大号", "中号", "加大", "小号", "迷你", "mini", "加宽", "加厚", "加绒", "锁边", "包边",
+  "防水", "防滑", "耐磨", "耐用", "吸水", "速干", "透气", "便携", "家用", "商用", "办公", "电脑", "台式", "桌面", "桌搭",
+  "通用", "新款", "热卖", "创意", "个性", "简约", "百搭", "实用", "高清", "印花", "定制", "高颜值", "品质", "优选",
+  "柔软", "顺滑", "精细", "橡胶", "网红", "长条", "方形", "圆形", "入户", "玄关", "男女通用",
 ].sort((a, b) => b.length - a.length);
 
-/** 提取商机名剥离品类词与纯尺寸/基础属性词后的真实卖点/主题词（用于拦截纯泛词商机 & 精准度打分） */
-export function extractClueDistinctiveCore(clueName: string): string {
+/** 提取商机名剥离叶子类目词与纯尺寸/基础泛修饰词后的真实卖点核心（全品类通用） */
+export function extractClueDistinctiveCore(clueName: string, leafCategoryName?: string): string {
   let rem = String(clueName || "").toLowerCase().replace(/[\s\-_/|·,，、。!！?？【】\[\]()（）]+/g, "");
+  const leaf = String(leafCategoryName || "").toLowerCase().trim();
+  if (leaf.length >= 2 && rem.includes(leaf)) {
+    rem = rem.split(leaf).join("");
+  }
   for (const tok of GENERIC_FILLER_TOKENS_DESC) {
     const lt = tok.toLowerCase();
     if (rem.includes(lt)) {
@@ -565,11 +624,11 @@ export function extractClueDistinctiveCore(clueName: string): string {
 }
 
 /**
- * 拦截「过于通用的纯品类/纯尺寸/纯基础属性」商机（如「超大号鼠标垫」「创意加厚超大号鼠标垫」「加厚锁边办公鼠标垫」「防滑地垫」「创意马克杯」）：
- * 剥离品类和基础属性后不足 2 字，说明没有具体画风/图案/题材/人群/礼赠场景，精准流量价值低，直接过滤。
+ * 拦截「过于通用的纯品类/纯尺寸/纯基础属性」商机（全行业通用，如「超大号鼠标垫」「新款连衣裙」「创意马克杯」）：
+ * 剥离商品叶子类目词和通用泛修饰词后不足 2 字，说明没有具体卖点/款式/风格/场景，直接过滤。
  */
-export function isOverlyGenericClue(clueName: string): boolean {
-  return extractClueDistinctiveCore(clueName).length < 2;
+export function isOverlyGenericClue(clueName: string, leafCategoryName?: string): boolean {
+  return extractClueDistinctiveCore(clueName, leafCategoryName).length < 2;
 }
 
 /** 动态计算商机卖点核心与商品原标题（含同题材近义词）的重叠度，精准主题商机大幅加权 */
@@ -670,44 +729,63 @@ export function hasSpecConflict(productTitle: string, requiredWords: string[]): 
 export function extractDeterministicKeywords(product: {
   productTitle: string;
   categoryPath: string;
+  suggestSeoTitleWords?: string[];
 }): string[] {
-  const title = String(product.productTitle || "").trim();
+  const title = sanitizeHistoricalPollutedTitle(product.productTitle);
   const out: string[] = [];
   const push = (w: string) => {
     const c = w.trim();
     if (c.length >= 2 && c.length <= 12 && !out.includes(c)) out.push(c);
   };
 
-  // 1. 识别核心品类词（如 鼠标垫、硅藻泥地垫、马克杯）
+  // 1. 识别核心品类词（先查叶子类目，再查常见品类词表，全品类通用）
+  const leafCat = getLeafCategoryName(product.categoryPath);
   const matchedNouns: string[] = [];
   for (const noun of COMMON_CATEGORY_NOUNS) {
     if (title.includes(noun)) matchedNouns.push(noun);
   }
   let coreNoun = matchedNouns.find((n) => n.length <= 4) || matchedNouns[0] || "";
-  if (!coreNoun) {
-    const leaf = String(product.categoryPath || "")
-      .split(">")
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .pop();
-    if (leaf) {
-      const part = leaf.split(/[\/、]/).map((s) => s.trim()).find((w) => w.length >= 2 && w.length <= 6 && !w.startsWith("其他"));
-      if (part) coreNoun = part;
+  if (!coreNoun && leafCat && leafCat.length >= 2 && leafCat.length <= 6) {
+    coreNoun = leafCat;
+  }
+
+  // 2. 从标题中剥离叶子类目词、常见品类词与泛修饰词，切出真实核心卖点片段（支持任意品类连续中文标题）
+  let stripped = title
+    .replace(/(高清满印|高清印花|高清|满印|印花|方形|圆形|长条|加长款|加长|超大号|加大|大号|中号|小号|加厚|锁边|防滑|耐磨|防水|速干|易清洗|可机洗|免洗|电脑垫|键盘垫|桌搭|办公|工位|送漫迷礼物|送漫迷|送朋友|送男生|送女生|送礼|礼物|生日礼物|定制|通用款|通用|新款|网红|爆款|周边|插画|图案|款式|咖啡杯|喝水杯|陶瓷杯|水杯|茶杯|情侣杯|硅藻泥|入户|玄关|浴室|卫生间|厨房|门口)/g, " ")
+    .replace(new RegExp(COMMON_CATEGORY_NOUNS.join("|"), "g"), " ");
+  if (coreNoun) {
+    stripped = stripped.split(coreNoun).join(" ");
+  }
+  stripped = stripped.replace(/[\s\-_/|·,，、。!！?？【】\[\]()（）]+/g, " ").trim();
+
+  const titleChunks: string[] = [];
+  for (const rawSeg of stripped.split(/\s+/).map((s) => s.trim()).filter((s) => s.length >= 2)) {
+    if (rawSeg.length <= 8) {
+      titleChunks.push(rawSeg);
+    } else {
+      // 连续无空格中文长标题：取头部 4 字核心卖点 + 中段 4 字卖点
+      titleChunks.push(rawSeg.slice(0, 4));
+      if (rawSeg.length >= 8) titleChunks.push(rawSeg.slice(4, 8));
     }
   }
 
-  // 2. 直接从商品已发布标题中剥离泛修饰词与品类词，动态截取标题原文里的独特印花主体片段
-  const stripped = title
-    .replace(/(高清满印|高清印花|高清|满印|印花|方形|圆形|长条|加长款|加长|超大号|加大|大号|中号|小号|加厚|锁边|防滑|耐磨|防水|速干|易清洗|可机洗|免洗|电脑垫|键盘垫|桌搭|办公|工位|送漫迷礼物|送漫迷|送朋友|送男生|送女生|送礼|礼物|生日礼物|定制|通用款|通用|新款|网红|爆款|周边|插画|图案|款式|咖啡杯|喝水杯|陶瓷杯|水杯|茶杯|情侣杯|硅藻泥|入户|玄关|浴室|卫生间|厨房|门口)/g, " ")
-    .replace(new RegExp(COMMON_CATEGORY_NOUNS.join("|"), "g"), " ")
-    .replace(/[\s\-_/|·,，、。!！?？【】\[\]()（）]+/g, " ")
-    .trim();
-  const titleChunks = stripped
-    .split(/\s+/)
-    .map((s) => s.trim())
-    .filter((s) => s.length >= 2 && s.length <= 8);
+  // 3. 优先利用平台给该商品推荐的真实热搜词（过滤纯泛词与裸品类词，全品类通用）
+  if (Array.isArray(product.suggestSeoTitleWords)) {
+    for (const sw of product.suggestSeoTitleWords) {
+      if (out.length >= 2) break;
+      const clean = String(sw || "").trim();
+      if (
+        clean.length >= 3 &&
+        clean.length <= 12 &&
+        clean.toLowerCase() !== coreNoun.toLowerCase() &&
+        !isOverlyGenericClue(clean, coreNoun)
+      ) {
+        push(clean);
+      }
+    }
+  }
 
-  // 3. 前 2 个槽位：先收标题命中的具体印花主题词 + 品类词，再收标题原文动态切出的主体词 + 品类词
+  // 4. 结合标题命中的具体主题词与动态切出的卖点片段 + 品类词
   const matchedThemes: string[] = [];
   for (const theme of POD_PRINT_THEMES) {
     if (title.includes(theme) && !matchedThemes.some((t) => t.includes(theme))) {
@@ -721,13 +799,13 @@ export function extractDeterministicKeywords(product: {
     else push(theme);
   }
   for (const chunk of titleChunks) {
-    if (out.length >= 2) break;
+    if (out.length >= 3) break;
     const lead = chunk.length > 5 ? chunk.slice(0, 4) : chunk;
     if (coreNoun && !lead.includes(coreNoun)) push(`${lead}${coreNoun}`);
     else push(lead);
   }
 
-  // 4. 第 3 个槽位固定留给「标题里真实出现的场景/风格/人群词 + 品类词」，提高平台商机命中率且不搜裸品类词
+  // 5. 补齐标题里真实出现的场景/风格/人群词 + 品类词
   const SCENE_STYLE_WORDS = [
     "生日礼物", "送女生", "送男生", "送朋友", "礼物", "情侣", "女生", "男生",
     "二次元", "动漫", "卡通", "可爱", "治愈系", "治愈", "电竞", "游戏",
@@ -742,13 +820,6 @@ export function extractDeterministicKeywords(product: {
         push(`${sw}${coreNoun}`);
       }
     }
-  }
-  // 若标题未命中上述场景词且仍不足 3 个，再从标题剩余片段补齐
-  for (const chunk of titleChunks) {
-    if (out.length >= 3) break;
-    const lead = chunk.length > 5 ? chunk.slice(0, 4) : chunk;
-    if (coreNoun && !lead.includes(coreNoun)) push(`${lead}${coreNoun}`);
-    else push(lead);
   }
 
   return out.slice(0, 3);
@@ -781,7 +852,7 @@ function evaluateDeterministicPick(
     return { tier: 0, score: -100 };
   }
 
-  const orig = String(product.productTitle || "").trim();
+  const orig = sanitizeHistoricalPollutedTitle(product.productTitle);
   const origLower = orig.toLowerCase();
   const missing = clue.requiredWords.filter(
     (w) => w && !origLower.includes(w.toLowerCase()),
@@ -1046,6 +1117,42 @@ function enrichProductKeywords(product: DoudianStoreProduct, baseKws: string[]):
   return out.slice(0, 4);
 }
 
+// 跨页复用缓存：相同标题骨架+叶子类目 2 小时内免重复调 AI 提词；被 AI 判为泛词/隐性品牌的商机 60 分钟全店直拦
+const KEYWORD_CACHE_TTL_MS = 2 * 60 * 60 * 1000;
+const BAD_CLUE_CACHE_TTL_MS = 60 * 60 * 1000;
+const keywordExtractCache = new Map<string, { at: number; keywords: string[] }>();
+const badClueVerdictCache = new Map<number, { at: number; reason: string }>();
+
+export function isClueCachedBad(clueId: number): boolean {
+  const hit = badClueVerdictCache.get(Number(clueId));
+  if (!hit) return false;
+  if (Date.now() - hit.at > BAD_CLUE_CACHE_TTL_MS) {
+    badClueVerdictCache.delete(Number(clueId));
+    return false;
+  }
+  return true;
+}
+
+export function markClueCachedBad(clueId: number, reason = "AI判定泛词或隐性品牌"): void {
+  const cid = Number(clueId);
+  if (cid > 0) badClueVerdictCache.set(cid, { at: Date.now(), reason });
+}
+
+function buildKeywordCacheKey(product: { productTitle: string; categoryPath: string }): string {
+  const leaf = getLeafCategoryName(product.categoryPath).toLowerCase();
+  const cleanTitle = sanitizeHistoricalPollutedTitle(product.productTitle)
+    .toLowerCase()
+    .replace(/[\s\-_/|·,，、。!！?？【】\[\]()（）]+/g, "")
+    .slice(0, 24);
+  return `${leaf}::${cleanTitle}`;
+}
+
+/**
+ * 全品类通用整页批量提词（极省 Token）：
+ * 1. 先查 2 小时标题骨架缓存，同款/相似商品 0 Token 直接复用；
+ * 2. 未命中缓存的整页打包为 1 次极简 JSON 请求，适用于任意抖店任意品类；
+ * 3. 严禁输出裸品类词与纯尺寸泛词。
+ */
 export async function extractKeywordsForProducts(
   products: DoudianStoreProduct[],
   aiMode: DoudianAiMode = "smart",
@@ -1056,60 +1163,296 @@ export async function extractKeywordsForProducts(
   aiModel?: string;
   aiNote?: string;
 }> {
-  const deterministicMap: Record<string, string[]> = {};
+  const merged: Record<string, string[]> = {};
+  const uncached: DoudianStoreProduct[] = [];
+  const now = Date.now();
+
   for (const p of products) {
-    deterministicMap[p.productId] = enrichProductKeywords(p, extractDeterministicKeywords(p));
+    const leaf = getLeafCategoryName(p.categoryPath).toLowerCase();
+    const key = buildKeywordCacheKey(p);
+    const cached = keywordExtractCache.get(key);
+    if (cached && now - cached.at < KEYWORD_CACHE_TTL_MS && cached.keywords.length > 0) {
+      merged[p.productId] = cached.keywords;
+    } else {
+      const fallback = extractDeterministicKeywords(p).filter(
+        (w) => w.toLowerCase() !== leaf && !isOverlyGenericClue(w, leaf),
+      );
+      merged[p.productId] = fallback;
+      uncached.push(p);
+    }
   }
 
-  if (aiMode === "off" || products.length === 0) {
+  if (aiMode === "off" || uncached.length === 0) {
     return {
-      map: deterministicMap,
+      map: merged,
       aiUsed: false,
       aiSaved: true,
     };
   }
 
-  const systemPrompt = `你是抖店 POD（按需印花定制）电商运营专家。请严格根据每件商品「已发布的标题原文」，为其生成 3 个最适合去抖店商机中心搜索的中文商机词。
-规则（必须严格遵守）：
-1. **前 2 个词（精准印花主题）**：必须是标题里真实出现的「具体印花图案/题材/元素 + 核心品类词」（如「雨窗玫瑰鼠标垫」「程序员马克杯」「水豚鼠标垫」「暗黑巨龙鼠标垫」）。
-2. **第 3 个词（高命中场景/风格词）**：必须是标题里真实出现的「大风格/人群/场景/规格特征 + 核心品类词」（如「治愈系鼠标垫」「女生鼠标垫」「生日礼物马克杯」「创意马克杯」「卡通鼠标垫」「加长鼠标垫」「复古地垫」），确保即使细分印花词在平台无商机，也能命中与标题高度相关的同品类商机。
-3. **严禁输出光秃秃的裸品类词**（绝不能单独输出「鼠标垫」「马克杯」「地垫」「门垫」），也不要脱离标题瞎编不存在的 IP、品牌或材质。
-4. 每个词 3~10 个字，简洁好搜；只返回严格 JSON：{"items":{"<productId>":["词1","词2","词3"]}}`;
+  const systemPrompt = `你是全品类抖店选词助手。根据商品标题(t)和叶子类目(c)，为每件商品提取2个最易命中抖店商机库的短搜索词。
+规则：
+1. 必须短词优先（4~6字最佳，最多不超过7字）：格式为「1个最核心的风格/主题/材质/功能/人群词 + 品类词」（如「二次元鼠标垫」「国风鼠标垫」「猫咪鼠标垫」「法式连衣裙」「降噪蓝牙耳机」「鸡肉猫零食」），同页同类题材商品尽量复用相同的短词！
+2. 严禁7字以上的超长生造细节词（如「粉发少女虎斑猫鼠标垫」平台搜不出结果且浪费请求），严禁裸品类词（如单独「鼠标垫」）和纯尺寸/泛词（如「超大号鼠标垫」「新款女装」）。
+3. 仅返回紧凑JSON：{"items":{"id":["短词1","短词2"]}}`;
 
   const userPrompt = JSON.stringify(
-    products.map((p) => ({
-      productId: p.productId,
-      title: p.productTitle,
-      categoryPath: p.categoryPath,
+    uncached.map((p) => ({
+      id: p.productId,
+      t: sanitizeHistoricalPollutedTitle(p.productTitle).slice(0, 36),
+      c: getLeafCategoryName(p.categoryPath),
     })),
   );
 
   const aiRes = await callClientAiJson(systemPrompt, userPrompt, 24_000);
   if (!aiRes.ok || !aiRes.data?.items) {
     return {
-      map: deterministicMap,
+      map: merged,
       aiUsed: false,
       aiSaved: false,
       aiModel: aiRes.model,
-      aiNote: aiRes.error || "已回退基于标题的本地拆词",
+      aiNote: aiRes.error || "已回退本地拆词",
     };
   }
 
-  const merged: Record<string, string[]> = { ...deterministicMap };
-  for (const p of products) {
+  for (const p of uncached) {
+    const leaf = getLeafCategoryName(p.categoryPath).toLowerCase();
     const raw = aiRes.data.items?.[p.productId];
     if (Array.isArray(raw)) {
-      const cleaned = raw
-        .map((w: any) => String(w || "").trim())
-        .filter((w: string) => w.length >= 2 && w.length <= 12 && !BARE_GENERIC_CAT_SET.has(w.toLowerCase()))
-        .slice(0, 3);
+      const cleaned = Array.from(
+        new Set(
+          raw
+            .map((w: any) => String(w || "").trim())
+            .filter(
+              (w: string) =>
+                w.length >= 2 &&
+                w.length <= 8 &&
+                w.toLowerCase() !== leaf &&
+                !BARE_GENERIC_CAT_SET.has(w.toLowerCase()) &&
+                !isOverlyGenericClue(w, leaf),
+            ),
+        ),
+      ).slice(0, 2);
       if (cleaned.length > 0) {
         merged[p.productId] = enrichProductKeywords(p, cleaned);
+        keywordExtractCache.set(buildKeywordCacheKey(p), { at: Date.now(), keywords: merged[p.productId] });
       }
     }
   }
 
   return { map: merged, aiUsed: true, aiSaved: false, aiModel: aiRes.model };
+}
+
+/**
+ * 全品类通用「整页批量商机合理性裁判 + 零 Token 本地改标」引擎（核心省 Token）：
+ * 1. 先走全品类客观硬门禁（叶子类目一致 + 非品牌 + 非泛词 + 无颜色/规格冲突 + 未命中全局 badClue 缓存）；
+ * 2. 原标题已 100% 包含商机全部必填词的 → 零改标零 AI 直接通过；
+ * 3. 整页所有需要补词的候选合并成「1 次极简 AI 批量裁判请求」，AI 仅返回通过的 clueId 列表与全店拉黑的泛词/隐性品牌 clueId，
+ *    不生成长标题（本地 buildFallbackTitle 100% 确定性生成合规标题），节省 85%+ Token！
+ */
+export async function judgeCandidatesBatchForPage(params: {
+  items: Array<{ product: DoudianStoreProduct; candidates: DoudianCandidateClue[] }>;
+  maxPicks: number;
+  ledgerSet: Set<string>;
+  aiMode: DoudianAiMode;
+}): Promise<{
+  picksByProduct: Record<string, DoudianAssociateCandidate[]>;
+  aiCallsUsed: number;
+  aiCallsSaved: number;
+  aiModel?: string;
+}> {
+  const { items, maxPicks, ledgerSet, aiMode } = params;
+  const picksByProduct: Record<string, DoudianAssociateCandidate[]> = {};
+  let aiCallsUsed = 0;
+  let aiCallsSaved = 0;
+  let aiModel: string | undefined;
+
+  const pendingJudgeRows: Array<{
+    product: DoudianStoreProduct;
+    cleanTitle: string;
+    leafCat: string;
+    directPicks: DoudianAssociateCandidate[];
+    needJudge: Array<{ clue: DoudianCandidateClue; missing: string[] }>;
+  }> = [];
+
+  for (const { product, candidates } of items) {
+    const cleanTitle = sanitizeHistoricalPollutedTitle(product.productTitle);
+    const cleanLower = cleanTitle.toLowerCase();
+    const leafCat = getLeafCategoryName(product.categoryPath);
+
+    const eligible = candidates.filter(
+      (c) =>
+        !c.isBrandClue &&
+        !isClueCachedBad(c.clueId) &&
+        isCategoryCompatible(product, c) &&
+        !isOverlyGenericClue(c.name, leafCat) &&
+        !isHardwareBrandNoiseClue(c.name) &&
+        !hasColorConflict(cleanTitle, c.name) &&
+        !hasSizeConflict(cleanTitle, c.name) &&
+        !hasSpecConflict(cleanTitle, [c.name, ...c.requiredWords]) &&
+        !ledgerSet.has(`${product.productId}:${c.clueId}`),
+    );
+
+    const directPicks: DoudianAssociateCandidate[] = [];
+    const needJudge: Array<{ clue: DoudianCandidateClue; missing: string[] }> = [];
+
+    for (const c of eligible) {
+      const missing = (c.requiredWords || []).filter(
+        (w) => w && !cleanLower.includes(w.toLowerCase()),
+      );
+      if (missing.length === 0) {
+        const v = validateDoudianTitle(cleanTitle, c.requiredWords);
+        if (v.ok) {
+          directPicks.push({
+            clueId: c.clueId,
+            clueName: c.name,
+            isBrandClue: false,
+            brandLabel: "",
+            categoryPath: c.categoryPath.join(">"),
+            searchHeatRange: c.searchHeatRange,
+            profitNames: c.profitNames,
+            requiredWords: c.requiredWords,
+            missingBeforeWords: [],
+            newTitle: cleanTitle,
+            usedHotWords: [],
+            reason: "规则直通：叶子类目一致且原标题全含商机词",
+            validation: v,
+            alreadyAssociated: false,
+            decisionSource: "rule",
+          });
+          continue;
+        }
+      }
+      if (needJudge.length < 8) {
+        needJudge.push({ clue: c, missing });
+      }
+    }
+
+    if (directPicks.length >= maxPicks || needJudge.length === 0 || aiMode === "off") {
+      if (aiMode === "off" && directPicks.length < maxPicks) {
+        for (const nj of needJudge) {
+          if (directPicks.length >= maxPicks) break;
+          if (hasUnmatchedSubjectWord(cleanTitle, nj.clue.requiredWords)) continue;
+          const title = buildFallbackTitle(cleanTitle, nj.clue.requiredWords);
+          const v = validateDoudianTitle(title, nj.clue.requiredWords);
+          if (!v.ok) continue;
+          directPicks.push({
+            clueId: nj.clue.clueId,
+            clueName: nj.clue.name,
+            isBrandClue: false,
+            brandLabel: "",
+            categoryPath: nj.clue.categoryPath.join(">"),
+            searchHeatRange: nj.clue.searchHeatRange,
+            profitNames: nj.clue.profitNames,
+            requiredWords: nj.clue.requiredWords,
+            missingBeforeWords: nj.missing,
+            newTitle: title,
+            usedHotWords: [],
+            reason: `规则补词：末尾补充「${nj.missing.join("、")}」`,
+            validation: v,
+            alreadyAssociated: false,
+            decisionSource: "rule",
+          });
+        }
+      }
+      picksByProduct[product.productId] = directPicks.slice(0, maxPicks);
+      aiCallsSaved++;
+      continue;
+    }
+
+    pendingJudgeRows.push({ product, cleanTitle, leafCat, directPicks, needJudge });
+  }
+
+  if (pendingJudgeRows.length > 0) {
+    const systemPrompt = `你是全品类抖店商机审核裁判。逐个商品判断候选商机[cid,商机名,需补词]是否与商品标题(t)和类目(c)高度匹配且易过审。
+严格标准：
+1. 只通过商品本身真实具备对应风格/卖点/材质/人群/形态的商机（禁止硬凑无关风格、跨形态尺寸、未标注品牌/型号、或纯泛词）。
+2. 若某商机明显是隐性品牌/型号或过于宽泛无特色，把其cid放进bad数组以便全店复用过滤。
+3. 仅返回紧凑JSON：{"ok":{"pid":[cid1,cid2]},"bad":[cid]}`;
+
+    const compactPayload = pendingJudgeRows.map((row) => ({
+      id: row.product.productId,
+      t: row.cleanTitle.slice(0, 36),
+      c: row.leafCat,
+      cs: row.needJudge.map((nj) => [nj.clue.clueId, nj.clue.name, nj.missing.join("/")]),
+    }));
+
+    const aiRes = await callClientAiJson(systemPrompt, JSON.stringify(compactPayload), 25_000);
+    aiModel = aiRes.model;
+    if (aiRes.ok && aiRes.data) {
+      aiCallsUsed += 1;
+      if (pendingJudgeRows.length > 1) {
+        aiCallsSaved += pendingJudgeRows.length - 1;
+      }
+      const badList = Array.isArray(aiRes.data.bad) ? aiRes.data.bad : [];
+      for (const badId of badList) {
+        markClueCachedBad(Number(badId), "批量AI裁判判定为泛词或隐性品牌");
+      }
+      const okMap = aiRes.data.ok && typeof aiRes.data.ok === "object" ? aiRes.data.ok : {};
+      for (const row of pendingJudgeRows) {
+        const picked = [...row.directPicks];
+        const approvedIds = new Set<number>(
+          (Array.isArray(okMap[row.product.productId]) ? okMap[row.product.productId] : []).map(Number),
+        );
+        for (const nj of row.needJudge) {
+          if (picked.length >= maxPicks) break;
+          if (!approvedIds.has(nj.clue.clueId) || isClueCachedBad(nj.clue.clueId)) continue;
+          const title = buildFallbackTitle(row.cleanTitle, nj.clue.requiredWords);
+          const v = validateDoudianTitle(title, nj.clue.requiredWords);
+          if (!v.ok) continue;
+          picked.push({
+            clueId: nj.clue.clueId,
+            clueName: nj.clue.name,
+            isBrandClue: false,
+            brandLabel: "",
+            categoryPath: nj.clue.categoryPath.join(">"),
+            searchHeatRange: nj.clue.searchHeatRange,
+            profitNames: nj.clue.profitNames,
+            requiredWords: nj.clue.requiredWords,
+            missingBeforeWords: nj.missing,
+            newTitle: title,
+            usedHotWords: [],
+            reason: `AI批量复核通过：原标题前置，末尾补「${nj.missing.join("、")}」`,
+            validation: v,
+            alreadyAssociated: false,
+            decisionSource: "ai",
+          });
+        }
+        picksByProduct[row.product.productId] = picked.slice(0, maxPicks);
+      }
+    } else {
+      for (const row of pendingJudgeRows) {
+        const picked = [...row.directPicks];
+        for (const nj of row.needJudge) {
+          if (picked.length >= maxPicks) break;
+          if (hasUnmatchedSubjectWord(row.cleanTitle, nj.clue.requiredWords)) continue;
+          const title = buildFallbackTitle(row.cleanTitle, nj.clue.requiredWords);
+          const v = validateDoudianTitle(title, nj.clue.requiredWords);
+          if (!v.ok) continue;
+          picked.push({
+            clueId: nj.clue.clueId,
+            clueName: nj.clue.name,
+            isBrandClue: false,
+            brandLabel: "",
+            categoryPath: nj.clue.categoryPath.join(">"),
+            searchHeatRange: nj.clue.searchHeatRange,
+            profitNames: nj.clue.profitNames,
+            requiredWords: nj.clue.requiredWords,
+            missingBeforeWords: nj.missing,
+            newTitle: title,
+            usedHotWords: [],
+            reason: `规则兜底：末尾补充「${nj.missing.join("、")}」`,
+            validation: v,
+            alreadyAssociated: false,
+            decisionSource: "rule",
+          });
+        }
+        picksByProduct[row.product.productId] = picked.slice(0, maxPicks);
+      }
+    }
+  }
+
+  return { picksByProduct, aiCallsUsed, aiCallsSaved, aiModel };
 }
 
 export async function selectAndRewriteForProduct(

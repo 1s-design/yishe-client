@@ -6,22 +6,24 @@ import {
   appendDoudianLedger,
   calcThemeOverlapScore,
   extractKeywordsForProducts,
+  getLeafCategoryName,
   hasColorConflict,
   hasSizeConflict,
+  isCategoryCompatible,
   isClueBlacklisted,
+  isClueCachedBad,
   isCrossCategoryClue,
   isHardwareBrandNoiseClue,
   isOverlyGenericClue,
+  judgeCandidatesBatchForPage,
   readDoudianClueBlacklist,
   readDoudianLedger,
-  selectAndRewriteForProduct,
   validateDoudianTitle,
   type DoudianAiMode,
   type DoudianCandidateClue,
   type DoudianLedgerEntry,
   type DoudianProductAssociatePlan,
   type DoudianStoreProduct,
-  sanitizeClueRequiredWords,
 } from "./title-rules";
 
 export interface DoudianAssociateExecuteItem {
@@ -293,7 +295,7 @@ export async function generateDoudianAssociatePlan(params: {
   totalKeywordsSearched: number;
   totalCluesFetched: number;
 }> {
-  const products = Array.isArray(params.products) ? params.products.slice(0, 10) : [];
+  const products = Array.isArray(params.products) ? params.products.slice(0, 30) : [];
   if (products.length === 0) {
     throw new Error("请至少选择 1 个本店商品");
   }
@@ -331,15 +333,29 @@ export async function generateDoudianAssociatePlan(params: {
   );
 
   // Step 2: 优先复用 30 分钟内同类关键词缓存，未命中的才走浏览器直调 clue/common/real_time_list
+  // 按词频从高到低排序（优先搜本页多件商品共用的高频短词），且单页最多只发 8 个未缓存新词请求，彻底杜绝高频连搜触发 10001010A 风控
+  const kwFreq = new Map<string, number>();
+  for (const list of Object.values(kwResult.map)) {
+    for (const rawKw of list) {
+      const k = rawKw.trim();
+      if (k) kwFreq.set(k, (kwFreq.get(k) || 0) + 1);
+    }
+  }
+  const sortedKeywords = [... uniqueKeywords].sort((a, b) => {
+    const df = (kwFreq.get(b) || 0) - (kwFreq.get(a) || 0);
+    return df !== 0 ? df : a.length - b.length;
+  });
+
   const now = Date.now();
   const rawByKeyword: Record<string, any[]> = {};
   const uncachedKeywords: string[] = [];
-  for (const kw of uniqueKeywords) {
+  const MAX_UNCACHED_SEARCH_PER_PAGE = 8;
+  for (const kw of sortedKeywords) {
     const cached = clueSearchCache.get(`${kw}::${cluesPerKeyword}`);
     if (cached && now - cached.at < CLUE_SEARCH_TTL_MS) {
       rawByKeyword[kw] = cached.list;
       cacheHits++;
-    } else {
+    } else if (uncachedKeywords.length < MAX_UNCACHED_SEARCH_PER_PAGE) {
       uncachedKeywords.push(kw);
     }
   }
@@ -376,7 +392,7 @@ export async function generateDoudianAssociatePlan(params: {
       const errors = [];
       for (let i = 0; i < keywords.length; i += 1) {
         const kw = keywords[i];
-        if (i > 0) await sleep(350);
+        if (i > 0) await sleep(2000 + Math.floor(Math.random() * 800));
         const res = await postJson('/api/commop/business_chance_center/clue/common/real_time_list', {
           condition: {
             clue_info: kw,
@@ -497,8 +513,11 @@ export async function generateDoudianAssociatePlan(params: {
         const brandLabel = isNoBrandSentinel ? "" : rawBrandLabel;
         const isBrandClue =
           !isNoBrandSentinel && (Number(raw.brandId) > 0 || brandLabel.length > 0);
+        const prodLeaf = getLeafCategoryName(product.categoryPath);
         if (!includeBrand && isBrandClue) continue;
-        if (isOverlyGenericClue(raw.name)) continue;
+        if (isClueCachedBad(raw.clueId)) continue;
+        if (!isCategoryCompatible(product, raw)) continue;
+        if (isOverlyGenericClue(raw.name, prodLeaf)) continue;
         if (isHardwareBrandNoiseClue(raw.name)) continue;
         if (isCrossCategoryClue(product, raw)) continue;
         if (hasColorConflict(product.productTitle, raw.name)) continue;
@@ -606,58 +625,47 @@ export async function generateDoudianAssociatePlan(params: {
       .map((e) => `${e.productId}:${e.clueId}`),
   );
 
-  // Step 5: 确定性优先 + 关键时刻 AI 介入逐品优选 Top K + 60 权重硬门禁（并发 3 路）
-  const plans: DoudianProductAssociatePlan[] = new Array(products.length);
-  let anyAiRewriteUsed = false;
-  let resolvedModel = kwResult.aiModel;
-
-  const CONCURRENCY = 3;
-  for (let i = 0; i < products.length; i += CONCURRENCY) {
-    const batch = products.slice(i, i + CONCURRENCY);
-    await Promise.all(
-      batch.map(async (product, offset) => {
-        const pool = (candidatesPerProduct.get(product.productId) || [])
-          .map((c) => {
-            const words = participleMap[String(c.clueId)];
-            // 逐品模式必须保留平台官方完整分词，与页面实时校验口径一致（否则删掉非通用词会误判为「原标题已满足」导致提交时报缺商机词）
-            const fullWords = Array.isArray(words)
-              ? Array.from(new Set(words.map((w) => String(w || "").trim()).filter(Boolean)))
-              : [];
-            return {
-              ...c,
-              requiredWords: fullWords,
-            };
-          })
-          .filter((c) => c.requiredWords.length > 0);
-
-        const { picks, aiUsed, aiSaved, aiModel } = await selectAndRewriteForProduct(
-          product,
-          pool,
-          maxCluesPerProduct,
-          ledgerSet,
-          aiMode,
-        );
-        if (aiUsed) {
-          anyAiRewriteUsed = true;
-          aiCallsUsed += 1;
-        }
-        if (aiSaved) aiCallsSaved += 1;
-        if (aiModel && !resolvedModel) resolvedModel = aiModel;
-
-        plans[i + offset] = {
-          productId: product.productId,
-          productTitle: product.productTitle,
-          picUrl: product.picUrl,
-          categoryPath: product.categoryPath,
-          categoryId: product.categoryId,
-          suggestSeoTitleWords: product.suggestSeoTitleWords,
-          extractedKeywords: kwResult.map[product.productId] || [],
-          totalCandidatesScanned: pool.length,
-          picks,
+  // Step 5: 整页批量裁判（零改标零 AI 直通 + 需补词合并为 1 次极简 AI 裁判 + 确定性本地改标）
+  const batchItems = products.map((product) => {
+    const pool = (candidatesPerProduct.get(product.productId) || [])
+      .map((c) => {
+        const words = participleMap[String(c.clueId)];
+        // 逐品模式必须保留平台官方完整分词，与页面实时校验口径一致（否则删掉非通用词会误判为「原标题已满足」导致提交时报缺商机词）
+        const fullWords = Array.isArray(words)
+          ? Array.from(new Set(words.map((w) => String(w || "").trim()).filter(Boolean)))
+          : [];
+        return {
+          ...c,
+          requiredWords: fullWords,
         };
-      }),
-    );
-  }
+      })
+      .filter((c) => c.requiredWords.length > 0);
+    return { product, candidates: pool };
+  });
+
+  const batchJudgeRes = await judgeCandidatesBatchForPage({
+    items: batchItems,
+    maxPicks: maxCluesPerProduct,
+    ledgerSet,
+    aiMode,
+  });
+
+  aiCallsUsed += batchJudgeRes.aiCallsUsed;
+  aiCallsSaved += batchJudgeRes.aiCallsSaved;
+  const anyAiRewriteUsed = batchJudgeRes.aiCallsUsed > 0;
+  const resolvedModel = kwResult.aiModel || batchJudgeRes.aiModel;
+
+  const plans: DoudianProductAssociatePlan[] = batchItems.map(({ product, candidates }) => ({
+    productId: product.productId,
+    productTitle: product.productTitle,
+    picUrl: product.picUrl,
+    categoryPath: product.categoryPath,
+    categoryId: product.categoryId,
+    suggestSeoTitleWords: product.suggestSeoTitleWords,
+    extractedKeywords: kwResult.map[product.productId] || [],
+    totalCandidatesScanned: candidates.length,
+    picks: batchJudgeRes.picksByProduct[product.productId] || [],
+  }));
 
   return {
     plans,
@@ -1180,82 +1188,10 @@ export async function fetchDoudianAuditRecords(params: {
       if (String(c.url).includes('item_submit/common/list')) absorbJson(c.data);
     });
 
-    // B. 重放接口分页（快，签名可能过期）
-    if (apiReq) {
-      const skipHeaders = new Set(['host', 'connection', 'content-length', 'accept-encoding', 'cookie']);
-      const headers = {};
-      Object.keys(apiReq.headers || {}).forEach((k) => {
-        if (skipHeaders.has(String(k).toLowerCase())) return;
-        headers[k] = apiReq.headers[k];
-      });
-      const isJsonBody = /^[\\[{]/.test(String(apiReq.postData || '').trim());
-      let emptyStreak = 0;
-      try {
-        // 只重放第 1 页（换成 50 条/页一次拿 50 条）。翻第 2 页会被平台风控拦截
-        // （10001010A 当前环境存在风险），而且会把整个会话标记成风险环境，
-        // 所以后续翻页一律交给页面自己的控件，这里绝不连续重放。
-        for (let p = 1; p <= 1; p += 1) {
-          const u = new URL(apiReq.url);
-          let body = apiReq.postData;
-          let bodyHasPageField = false;
-          if (isJsonBody) {
-            try {
-              const obj = JSON.parse(body || '{}');
-              Object.keys(obj).forEach((k) => {
-                if (/^(page|page_no|pageNo|page_index|pageIndex|pn|offset)$/i.test(k)) {
-                  bodyHasPageField = true;
-                  if (p > 1) obj[k] = typeof obj[k] === 'number' ? p : String(p);
-                } else if (/^(size|page_size|pageSize|page_limit|limit)$/i.test(k)) {
-                  obj[k] = typeof obj[k] === 'number' ? apiPageSize : String(apiPageSize);
-                }
-              });
-              body = JSON.stringify(obj);
-            } catch (e) {}
-          }
-          if (!bodyHasPageField) {
-            if (!u.searchParams.has('page') && !u.searchParams.has('page_no') && !u.searchParams.has('pageNo')) {
-              u.searchParams.set('page', String(p));
-            }
-            if (!u.searchParams.has('size') && !u.searchParams.has('page_size') && !u.searchParams.has('pageSize')) {
-              u.searchParams.set('page_size', String(apiPageSize));
-            }
-          }
-          const resp = await page.request.fetch(u.toString(), {
-            method: apiReq.method || 'GET',
-            headers: isJsonBody ? Object.assign({}, headers, { 'content-type': 'application/json' }) : headers,
-            data: (apiReq.method || 'GET') === 'GET' ? undefined : body,
-            failOnStatusCode: false,
-            timeout: 20000,
-          });
-          const text = await resp.text();
-          let json = null;
-          try { json = JSON.parse(text); } catch (e) {}
-          const fresh = absorbJson(json);
-          if (fresh < 0) {
-            apiError = '重放第 ' + p + ' 页返回非列表(HTTP ' + resp.status() + ')：' + String(text).slice(0, 120);
-            break;
-          }
-          if (!fresh) {
-            emptyStreak += 1;
-            if (emptyStreak >= 2) {
-              apiError = '自第 ' + (p - 1) + ' 页起连续无新增（接口可能忽略翻页参数）';
-              break;
-            }
-            continue;
-          }
-          emptyStreak = 0;
-          apiPages = p;
-          if (apiTotal && apiRows.length >= apiTotal) break;
-        }
-      } catch (e) {
-        apiError = String((e && e.message) || e);
-      }
-    } else {
-      apiError = '未捕获到 item_submit/common/list 请求';
-    }
+    // B. 禁用 page.request.fetch 篡改 page_size 重放（篡改请求体会导致 a_bogus 签名失配并触发 10001010A 污染整个浏览器会话）
+    //    后续翻页统一交由下方 C 的页面原生分页控件触发，由浏览器 BDMS 自动签名。
 
-    // C. 页面翻页兜底：接口重放到第 2 页会被风控拦（10001010A），
-    //    只能驱动页面自己的翻页控件，把每一页的接口响应吸收回来。
+    // C. 页面翻页兜底：驱动页面自己的翻页控件，把每一页的接口响应吸收回来。
     const needMore = apiRows.length < Math.max(15, Math.floor(apiTotal * 0.6));
     if (needMore) {
       await page.waitForTimeout(1200);
