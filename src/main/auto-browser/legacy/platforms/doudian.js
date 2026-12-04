@@ -31,6 +31,13 @@ const DETAIL_IMAGE_HOVER_SELECTOR = `${DETAIL_IMAGE_FIELD_SELECTOR} [class*="sty
 const DETAIL_IMAGE_DELETE_STANDARD_SELECTOR = `${DETAIL_IMAGE_FIELD_SELECTOR} [class*="styles_iconDelete__"]`;
 const DETAIL_IMAGE_DELETE_HOVER_DELAY_MS = 320;
 const DETAIL_IMAGE_FILL_FROM_MAIN_TEXT = "从主图填入";
+const DETAIL_ADVANCED_EDIT_TEXT = "高级编辑";
+// 注意：这是“创建文本详情”的入口元素，不是弹窗容器。
+// 点击它之后才会出现文本编辑框（textarea）。
+const DETAIL_CREATE_TEXT_SELECTOR = '[class^="style_component__"]';
+const DETAIL_TEXTAREA_PLACEHOLDER = "请输入文本内容";
+const DETAIL_TEXTAREA_SELECTOR = `textarea[placeholder="${DETAIL_TEXTAREA_PLACEHOLDER}"]`;
+const DETAIL_SAVE_TEXT = "保存";
 const DOUDIAN_PUBLISH_SUCCESS_TEXT_PATTERNS = [
   "商品提交成功",
   "商品创建成功",
@@ -2237,6 +2244,721 @@ async function waitForDetailFillFromMainReady(page) {
   );
 }
 
+async function resolveVisibleElementBySelector(page, selector) {
+  const locators = page.locator(selector);
+  const count = await locators.count().catch(() => 0);
+  for (let index = 0; index < count; index += 1) {
+    const candidate = locators.nth(index);
+    if (await candidate.isVisible().catch(() => false)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+async function clickTextButtonByJs(page, text, scopeSelector = "body") {
+  return await page.evaluate(
+    ({ buttonText, selector }) => {
+      const normalize = (value) => String(value || "").replace(/\s+/g, "");
+      const targetText = normalize(buttonText);
+      const roots = selector
+        ? Array.from(document.querySelectorAll(selector))
+        : [document];
+      const candidates = [];
+      roots.forEach((root) => {
+        if (!root || typeof root.querySelectorAll !== "function") return;
+        candidates.push(
+          ...Array.from(
+            root.querySelectorAll(
+              'button, [role="button"], [class*="button"], [class*="Button"], [class*="btn"], [class*="Btn"]',
+            ),
+          ),
+        );
+      });
+      const isVisible = (node) => {
+        if (!(node instanceof HTMLElement)) return false;
+        const style = window.getComputedStyle(node);
+        const rect = node.getBoundingClientRect();
+        return (
+          style.display !== "none" &&
+          style.visibility !== "hidden" &&
+          rect.width > 0 &&
+          rect.height > 0
+        );
+      };
+      const target = candidates.find(
+        (node) =>
+          normalize(node.textContent).includes(targetText) &&
+          isVisible(node) &&
+          !node.disabled &&
+          node.getAttribute("aria-disabled") !== "true",
+      );
+      if (!(target instanceof HTMLElement)) return false;
+      target.scrollIntoView({
+        block: "center",
+        inline: "center",
+        behavior: "instant",
+      });
+      const rect = target.getBoundingClientRect();
+      const eventInit = {
+        bubbles: true,
+        cancelable: true,
+        view: window,
+        clientX: rect.left + rect.width / 2,
+        clientY: rect.top + rect.height / 2,
+      };
+      [
+        "pointerover",
+        "mouseover",
+        "mouseenter",
+        "pointerdown",
+        "mousedown",
+        "pointerup",
+        "mouseup",
+        "click",
+      ].forEach((type) => target.dispatchEvent(new MouseEvent(type, eventInit)));
+      return true;
+    },
+    { buttonText: text, selector: scopeSelector },
+  );
+}
+
+async function clickAdvancedEditDetailButton(page, hoverMode) {
+  const buildCandidates = () => [
+    page
+      .locator(DETAIL_IMAGE_FIELD_SELECTOR)
+      .locator("button")
+      .filter({ hasText: DETAIL_ADVANCED_EDIT_TEXT })
+      .first(),
+    page
+      .locator(DETAIL_IMAGE_FIELD_SELECTOR)
+      .getByText(DETAIL_ADVANCED_EDIT_TEXT, { exact: false })
+      .first(),
+    page.locator("button").filter({ hasText: DETAIL_ADVANCED_EDIT_TEXT }).first(),
+    page.getByText(DETAIL_ADVANCED_EDIT_TEXT, { exact: false }).first(),
+  ];
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    for (const candidate of buildCandidates()) {
+      const count = await candidate.count().catch(() => 0);
+      if (!count) continue;
+      const visible = await candidate.isVisible().catch(() => false);
+      if (!visible) continue;
+      await clickWithFallback(
+        candidate,
+        () =>
+          clickTextButtonByJs(
+            page,
+            DETAIL_ADVANCED_EDIT_TEXT,
+            DETAIL_IMAGE_FIELD_SELECTOR,
+          ),
+        `抖店商品描述逻辑：已点击“${DETAIL_ADVANCED_EDIT_TEXT}”按钮`,
+        `抖店商品描述逻辑：已使用JS点击“${DETAIL_ADVANCED_EDIT_TEXT}”按钮`,
+      );
+      return { clicked: true, attempt: attempt + 1 };
+    }
+    if (attempt === 0) {
+      await triggerHover(
+        page,
+        DETAIL_IMAGE_FIELD_SELECTOR,
+        hoverMode,
+        "抖店商品描述逻辑",
+      ).catch(() => undefined);
+      await page.waitForTimeout(300);
+    }
+  }
+
+  return { clicked: false, attempt: 2 };
+}
+
+async function waitForDetailTextareaClosed(page) {
+  await page.waitForFunction(
+    (selector) => {
+      const nodes = Array.from(document.querySelectorAll(selector));
+      return !nodes.some((node) => {
+        if (!(node instanceof HTMLTextAreaElement)) return false;
+        const style = window.getComputedStyle(node);
+        const rect = node.getBoundingClientRect();
+        return (
+          style.display !== "none" &&
+          style.visibility !== "hidden" &&
+          rect.width > 0 &&
+          rect.height > 0
+        );
+      });
+    },
+    DETAIL_TEXTAREA_SELECTOR,
+    { timeout: 10000 },
+  );
+  return true;
+}
+
+// 高级编辑弹窗的兜底补救：已填内容尝试保存，保存不了就关掉弹窗。
+// 目的是绝不让弹窗残留在页面上遮挡后续步骤（否则每一步都会 30s 超时，
+// 最终任务 480s 执行超时，表现为“卡在详情页”）。
+async function recoverOrCloseAdvancedEditModal(page, filledCount) {
+  const outcome = { recovered: false, saved: false, closed: false };
+  if (filledCount > 0) {
+    try {
+      const saveMarked = await page.evaluate(
+        ({ placeholder, saveText }) => {
+          const normalize = (value) => String(value || "").replace(/\s+/g, "");
+          const isVisible = (node) => {
+            if (!(node instanceof HTMLElement)) return false;
+            const style = window.getComputedStyle(node);
+            const rect = node.getBoundingClientRect();
+            return (
+              style.display !== "none" &&
+              style.visibility !== "hidden" &&
+              rect.width > 0 &&
+              rect.height > 0
+            );
+          };
+          const btnSelector =
+            'button, [role="button"], [class*="button"], [class*="Button"], [class*="btn"], [class*="Btn"]';
+          const textareas = Array.from(
+            document.querySelectorAll(`textarea[placeholder="${placeholder}"]`),
+          ).filter(isVisible);
+          for (const textarea of textareas) {
+            let node = textarea;
+            let depth = 0;
+            while (node && depth < 20) {
+              const target = Array.from(node.querySelectorAll(btnSelector)).find(
+                (btn) =>
+                  normalize(btn.textContent) === saveText &&
+                  isVisible(btn) &&
+                  !btn.disabled &&
+                  btn.getAttribute("aria-disabled") !== "true",
+              );
+              if (target) {
+                document
+                  .querySelectorAll("[data-yishe-detail-save]")
+                  .forEach((n) => n.removeAttribute("data-yishe-detail-save"));
+                target.setAttribute("data-yishe-detail-save", "1");
+                return true;
+              }
+              node = node.parentElement;
+              depth += 1;
+            }
+          }
+          return false;
+        },
+        { placeholder: DETAIL_TEXTAREA_PLACEHOLDER, saveText: DETAIL_SAVE_TEXT },
+      );
+      if (saveMarked) {
+        const saveButton = page.locator('[data-yishe-detail-save="1"]').first();
+        await clickWithFallback(
+          saveButton,
+          () =>
+            page.evaluate(() => {
+              const node = document.querySelector(
+                '[data-yishe-detail-save="1"]',
+              );
+              if (!(node instanceof HTMLElement)) return false;
+              const rect = node.getBoundingClientRect();
+              const eventInit = {
+                bubbles: true,
+                cancelable: true,
+                view: window,
+                clientX: rect.left + rect.width / 2,
+                clientY: rect.top + rect.height / 2,
+              };
+              ["pointerdown", "mousedown", "pointerup", "mouseup", "click"].forEach(
+                (type) => node.dispatchEvent(new MouseEvent(type, eventInit)),
+              );
+              return true;
+            }),
+          "抖店商品描述逻辑：补救时已点击“保存”",
+          "抖店商品描述逻辑：补救时已使用JS点击“保存”",
+        );
+        await page.waitForTimeout(1500);
+        outcome.saved = await waitForDetailTextareaClosed(page).catch(
+          () => false,
+        );
+        outcome.recovered = outcome.saved;
+        outcome.closed = outcome.saved;
+        if (outcome.saved) return outcome;
+      }
+    } catch (error) {
+      logger.warn(
+        `抖店商品描述逻辑：弹窗补救保存失败: ${error?.message || error}`,
+      );
+    }
+  }
+  // 保存不了（或没填任何内容）：尝试关闭弹窗，避免遮挡后续步骤
+  try {
+    const closed = await page.evaluate(() => {
+      const normalize = (value) => String(value || "").replace(/\s+/g, "");
+      const isVisible = (node) => {
+        if (!(node instanceof HTMLElement)) return false;
+        const style = window.getComputedStyle(node);
+        const rect = node.getBoundingClientRect();
+        return (
+          style.display !== "none" &&
+          style.visibility !== "hidden" &&
+          rect.width > 0 &&
+          rect.height > 0
+        );
+      };
+      const btnSelector =
+        'button, [role="button"], [class*="button"], [class*="Button"], [class*="btn"], [class*="Btn"]';
+      const candidates = Array.from(document.querySelectorAll(btnSelector)).filter(
+        (btn) => isVisible(btn) && !btn.disabled,
+      );
+      // 优先“取消”，其次弹窗关闭按钮（aria-label=Close / class 含 close）
+      const cancelBtn =
+        candidates.find((btn) => normalize(btn.textContent) === "取消") ||
+        candidates.find((btn) => normalize(btn.textContent) === "关闭") ||
+        candidates.find(
+          (btn) =>
+            String(btn.getAttribute("aria-label") || "").toLowerCase() ===
+            "close",
+        ) ||
+        candidates.find((btn) =>
+          /close/i.test(String(btn.className || "")),
+        );
+      if (cancelBtn) {
+        cancelBtn.click();
+        return true;
+      }
+      return false;
+    });
+    if (closed) {
+      await page.waitForTimeout(800);
+      outcome.closed = await waitForDetailTextareaClosed(page).catch(
+        () => false,
+      );
+    }
+  } catch (error) {
+    logger.warn(
+      `抖店商品描述逻辑：弹窗关闭兜底失败: ${error?.message || error}`,
+    );
+  }
+  // 最后兜底：按 Esc
+  if (!outcome.closed) {
+    try {
+      await page.keyboard.press("Escape").catch(() => undefined);
+      await page.waitForTimeout(600);
+      outcome.closed = await waitForDetailTextareaClosed(page).catch(
+        () => false,
+      );
+    } catch {
+      // ignore
+    }
+  }
+  return outcome;
+}
+
+async function clickCreateTextDetailButton(page) {
+  // 高级编辑之后，需要点击“创建文本详情”入口，textarea 才会出现。
+  // 用户实测该入口为 document.querySelector('[class^="style_component__"]')。
+  // 页面上同前缀元素可能不止一个：优先取文字含“文本详情/创建/添加/新建”的，否则取第一个可见的。
+  const picked = await page.evaluate((selector) => {
+    const normalize = (value) => String(value || "").replace(/\s+/g, "");
+    const isVisible = (node) => {
+      if (!(node instanceof HTMLElement)) return false;
+      const style = window.getComputedStyle(node);
+      const rect = node.getBoundingClientRect();
+      return (
+        style.display !== "none" &&
+        style.visibility !== "hidden" &&
+        rect.width > 0 &&
+        rect.height > 0
+      );
+    };
+    document
+      .querySelectorAll("[data-yishe-create-text-detail]")
+      .forEach((node) => node.removeAttribute("data-yishe-create-text-detail"));
+    const nodes = Array.from(document.querySelectorAll(selector)).filter(isVisible);
+    const describe = (node) => ({
+      tag: node.tagName,
+      cls: String(node.className || "").slice(0, 120),
+      text: normalize(node.textContent).slice(0, 80),
+    });
+    const info = nodes.slice(0, 12).map(describe);
+    const target =
+      nodes.find((node) => /创建|添加|新建/.test(normalize(node.textContent))) ||
+      nodes.find((node) => /文本详情/.test(normalize(node.textContent))) ||
+      nodes[0];
+    if (target) target.setAttribute("data-yishe-create-text-detail", "1");
+    return { count: nodes.length, info, picked: target ? describe(target) : null };
+  }, DETAIL_CREATE_TEXT_SELECTOR);
+  logger.info(
+    `抖店商品描述逻辑：创建文本详情候选 ${JSON.stringify(picked)}`,
+  );
+
+  const target = page.locator('[data-yishe-create-text-detail="1"]').first();
+  if (!(await target.count().catch(() => 0))) {
+    return { clicked: false, ...picked };
+  }
+  await clickWithFallback(
+    target,
+    () =>
+      page.evaluate(() => {
+        const node = document.querySelector(
+          '[data-yishe-create-text-detail="1"]',
+        );
+        if (!(node instanceof HTMLElement)) return false;
+        node.scrollIntoView({
+          block: "center",
+          inline: "center",
+          behavior: "instant",
+        });
+        const rect = node.getBoundingClientRect();
+        const eventInit = {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          clientX: rect.left + rect.width / 2,
+          clientY: rect.top + rect.height / 2,
+        };
+        [
+          "pointerover",
+          "mouseover",
+          "mouseenter",
+          "pointerdown",
+          "mousedown",
+          "pointerup",
+          "mouseup",
+          "click",
+        ].forEach((type) => node.dispatchEvent(new MouseEvent(type, eventInit)));
+        return true;
+      }),
+    "抖店商品描述逻辑：已点击“创建文本详情”入口",
+    "抖店商品描述逻辑：已使用JS点击“创建文本详情”入口",
+  );
+  return { clicked: true, ...picked };
+}
+
+async function fillAdvancedDetailDescription(page, descriptions, hoverMode) {
+  const result = {
+    requested: true,
+    descriptionCount: Array.isArray(descriptions) ? descriptions.length : 0,
+    advancedEditClicked: false,
+    createTextDetailClicked: false,
+    createdCount: 0,
+    filledCount: 0,
+    saved: false,
+    modalClosed: false,
+  };
+
+  logger.info(
+    `抖店商品描述逻辑：准备打开高级编辑，待填描述 ${result.descriptionCount} 条`,
+  );
+  const advancedEdit = await clickAdvancedEditDetailButton(page, hoverMode);
+  result.advancedEditClicked = advancedEdit.clicked;
+  if (!advancedEdit.clicked) {
+    throw new Error(`未找到“${DETAIL_ADVANCED_EDIT_TEXT}”按钮`);
+  }
+
+  await page.waitForTimeout(400);
+
+  // 循环：点“创建文本详情” -> 填一条，重复 N 次；最后统一保存。
+  // 任一轮失败都不能让弹窗残留在页面上：先补救（保存已填内容或关闭弹窗）再抛错。
+  try {
+    for (const [index, text] of descriptions.entries()) {
+    // 每轮都给已存在的 textarea 打标记，这样能精确定位本轮新增的那个
+    await page.evaluate((selector) => {
+      document.querySelectorAll(selector).forEach((node) => {
+        node.setAttribute("data-yishe-detail-filled", "1");
+      });
+    }, DETAIL_TEXTAREA_SELECTOR);
+
+    const createResult = await clickCreateTextDetailButton(page);
+    if (!createResult.clicked) {
+      throw new Error(`第 ${index + 1} 条：未找到可点击的“创建文本详情”入口`);
+    }
+    result.createTextDetailClicked = true;
+    result.createdCount += 1;
+
+    // 等待一个“未标记”的新 textarea 出现
+    const newTextareaReady = await page
+      .waitForFunction(
+        (selector) => {
+          const nodes = Array.from(document.querySelectorAll(selector));
+          return nodes.some((node) => {
+            if (node.getAttribute("data-yishe-detail-filled") === "1") {
+              return false;
+            }
+            const style = window.getComputedStyle(node);
+            const rect = node.getBoundingClientRect();
+            return (
+              style.display !== "none" &&
+              style.visibility !== "hidden" &&
+              rect.width > 0 &&
+              rect.height > 0
+            );
+          });
+        },
+        DETAIL_TEXTAREA_SELECTOR,
+        { timeout: 10000 },
+      )
+      .then(() => true)
+      .catch(() => false);
+    if (!newTextareaReady) {
+      throw new Error(`第 ${index + 1} 条：点击“创建文本详情”后未出现新输入框`);
+    }
+
+    // 给本轮新增的 textarea 打标记并填入
+    await page.evaluate((selector) => {
+      document
+        .querySelectorAll('[data-yishe-detail-current]')
+        .forEach((node) => node.removeAttribute("data-yishe-detail-current"));
+      const nodes = Array.from(document.querySelectorAll(selector));
+      const target = nodes.find((node) => {
+        if (node.getAttribute("data-yishe-detail-filled") === "1") return false;
+        const style = window.getComputedStyle(node);
+        const rect = node.getBoundingClientRect();
+        return (
+          style.display !== "none" &&
+          style.visibility !== "hidden" &&
+          rect.width > 0 &&
+          rect.height > 0
+        );
+      });
+      if (target) target.setAttribute("data-yishe-detail-current", "1");
+    }, DETAIL_TEXTAREA_SELECTOR);
+
+    const textarea = page.locator('[data-yishe-detail-current="1"]').first();
+    if (!(await textarea.count().catch(() => 0))) {
+      throw new Error(`第 ${index + 1} 条：无法定位新建的输入框`);
+    }
+    await textarea.fill("").catch(() => undefined);
+    await textarea.fill(text);
+
+    const readback = await textarea.inputValue().catch(() => "");
+    if (String(readback || "").trim() !== text.trim()) {
+      logger.warn(`抖店商品描述逻辑：第 ${index + 1} 条描述回读校验未通过`);
+    } else {
+      logger.info(`抖店商品描述逻辑：第 ${index + 1} 条描述已填入并回读通过`);
+    }
+    result.filledCount += 1;
+    await page.waitForTimeout(150);
+    }
+  } catch (error) {
+    logger.warn(
+      `抖店商品描述逻辑：填入循环中断，尝试补救弹窗: ${error?.message || error}`,
+    );
+    const recovered = await recoverOrCloseAdvancedEditModal(
+      page,
+      result.filledCount,
+    ).catch(() => ({ recovered: false, saved: false, closed: false }));
+    result.saved = recovered.saved;
+    result.modalClosed = recovered.closed;
+    throw error;
+  }
+  result.filled = result.filledCount === descriptions.length;
+
+  // 全部填完后统一点一次“保存”：从任一可见 textarea 往上找同弹窗内的保存按钮
+  const saveMarked = await page.evaluate(
+    ({ placeholder, saveText }) => {
+      document
+        .querySelectorAll("[data-yishe-detail-save]")
+        .forEach((node) => node.removeAttribute("data-yishe-detail-save"));
+      const normalize = (value) => String(value || "").replace(/\s+/g, "");
+      const isVisible = (node) => {
+        if (!(node instanceof HTMLElement)) return false;
+        const style = window.getComputedStyle(node);
+        const rect = node.getBoundingClientRect();
+        return (
+          style.display !== "none" &&
+          style.visibility !== "hidden" &&
+          rect.width > 0 &&
+          rect.height > 0
+        );
+      };
+      const btnSelector =
+        'button, [role="button"], [class*="button"], [class*="Button"], [class*="btn"], [class*="Btn"]';
+      const textareas = Array.from(
+        document.querySelectorAll(`textarea[placeholder="${placeholder}"]`),
+      ).filter(isVisible);
+      const findSave = (scope) =>
+        Array.from(scope.querySelectorAll(btnSelector)).find(
+          (node) =>
+            normalize(node.textContent) === saveText &&
+            isVisible(node) &&
+            !node.disabled &&
+            node.getAttribute("aria-disabled") !== "true",
+        ) ||
+        Array.from(scope.querySelectorAll(btnSelector)).find(
+          (node) =>
+            normalize(node.textContent).includes(saveText) &&
+            isVisible(node) &&
+            !node.disabled &&
+            node.getAttribute("aria-disabled") !== "true",
+        );
+      for (const textarea of textareas) {
+        let node = textarea;
+        let depth = 0;
+        while (node && depth < 20) {
+          const target = findSave(node);
+          if (target) {
+            target.setAttribute("data-yishe-detail-save", "1");
+            return true;
+          }
+          node = node.parentElement;
+          depth += 1;
+        }
+      }
+      const fallbacks = Array.from(document.querySelectorAll(btnSelector)).filter(
+        (btn) =>
+          normalize(btn.textContent) === saveText &&
+          isVisible(btn) &&
+          !btn.disabled,
+      );
+      if (fallbacks.length) {
+        fallbacks[fallbacks.length - 1].setAttribute(
+          "data-yishe-detail-save",
+          "1",
+        );
+        return true;
+      }
+      return false;
+    },
+    { placeholder: DETAIL_TEXTAREA_PLACEHOLDER, saveText: DETAIL_SAVE_TEXT },
+  );
+  if (!saveMarked) {
+    throw new Error("高级编辑弹窗内未找到可点击的“保存”按钮");
+  }
+
+  const saveButton = page.locator('[data-yishe-detail-save="1"]').first();
+  await clickWithFallback(
+    saveButton,
+    () =>
+      page.evaluate(() => {
+        const node = document.querySelector('[data-yishe-detail-save="1"]');
+        if (!(node instanceof HTMLElement)) return false;
+        node.scrollIntoView({
+          block: "center",
+          inline: "center",
+          behavior: "instant",
+        });
+        const rect = node.getBoundingClientRect();
+        const eventInit = {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          clientX: rect.left + rect.width / 2,
+          clientY: rect.top + rect.height / 2,
+        };
+        [
+          "pointerover",
+          "mouseover",
+          "mouseenter",
+          "pointerdown",
+          "mousedown",
+          "pointerup",
+          "mouseup",
+          "click",
+        ].forEach((type) => node.dispatchEvent(new MouseEvent(type, eventInit)));
+        return true;
+      }),
+    "抖店商品描述逻辑：已点击弹窗内“保存”按钮",
+    "抖店商品描述逻辑：已使用JS点击弹窗内“保存”按钮",
+  );
+  result.saved = true;
+
+  // 保存后必须确认弹窗真的关闭；没关就重试一次保存，仍失败则抛错
+  // （触发补救逻辑），避免弹窗残留遮挡后续步骤。
+  let firstCloseCheck = await waitForDetailTextareaClosed(page).catch(
+    () => false,
+  );
+  if (!firstCloseCheck) {
+    logger.warn("抖店商品描述逻辑：首次保存后弹窗未关闭，重试一次保存");
+    await page.waitForTimeout(1200);
+    const retrySaveMarked = await page.evaluate(
+      ({ placeholder, saveText }) => {
+        const normalize = (value) => String(value || "").replace(/\s+/g, "");
+        const isVisible = (node) => {
+          if (!(node instanceof HTMLElement)) return false;
+          const style = window.getComputedStyle(node);
+          const rect = node.getBoundingClientRect();
+          return (
+            style.display !== "none" &&
+            style.visibility !== "hidden" &&
+            rect.width > 0 &&
+            rect.height > 0
+          );
+        };
+        const btnSelector =
+          'button, [role="button"], [class*="button"], [class*="Button"], [class*="btn"], [class*="Btn"]';
+        const textareas = Array.from(
+          document.querySelectorAll(`textarea[placeholder="${placeholder}"]`),
+        ).filter(isVisible);
+        for (const textarea of textareas) {
+          let node = textarea;
+          let depth = 0;
+          while (node && depth < 20) {
+            const target = Array.from(node.querySelectorAll(btnSelector)).find(
+              (btn) =>
+                normalize(btn.textContent) === saveText &&
+                isVisible(btn) &&
+                !btn.disabled &&
+                btn.getAttribute("aria-disabled") !== "true",
+            );
+            if (target) {
+              document
+                .querySelectorAll("[data-yishe-detail-save]")
+                .forEach((n) => n.removeAttribute("data-yishe-detail-save"));
+              target.setAttribute("data-yishe-detail-save", "1");
+              return true;
+            }
+            node = node.parentElement;
+            depth += 1;
+          }
+        }
+        return false;
+      },
+      { placeholder: DETAIL_TEXTAREA_PLACEHOLDER, saveText: DETAIL_SAVE_TEXT },
+    );
+    if (retrySaveMarked) {
+      const retrySaveButton = page
+        .locator('[data-yishe-detail-save="1"]')
+        .first();
+      await clickWithFallback(
+        retrySaveButton,
+        () =>
+          page.evaluate(() => {
+            const node = document.querySelector(
+              '[data-yishe-detail-save="1"]',
+            );
+            if (!(node instanceof HTMLElement)) return false;
+            const rect = node.getBoundingClientRect();
+            const eventInit = {
+              bubbles: true,
+              cancelable: true,
+              view: window,
+              clientX: rect.left + rect.width / 2,
+              clientY: rect.top + rect.height / 2,
+            };
+            [
+              "pointerdown",
+              "mousedown",
+              "pointerup",
+              "mouseup",
+              "click",
+            ].forEach((type) =>
+              node.dispatchEvent(new MouseEvent(type, eventInit)),
+            );
+            return true;
+          }),
+        "抖店商品描述逻辑：重试已点击弹窗内“保存”按钮",
+        "抖店商品描述逻辑：重试已使用JS点击弹窗内“保存”按钮",
+      );
+      await page.waitForTimeout(1500);
+    }
+    const retryCloseCheck = await waitForDetailTextareaClosed(page).catch(
+      () => false,
+    );
+    if (!retryCloseCheck) {
+      throw new Error("高级编辑弹窗点击保存后未关闭");
+    }
+  }
+  result.modalClosed = true;
+  logger.info("抖店商品描述逻辑：高级编辑弹窗已保存并关闭");
+  return result;
+}
+
 async function prepareImages(images, imageManager) {
   const filePaths = [];
   const tempFiles = [];
@@ -2452,6 +3174,30 @@ export async function publishToDoudian(publishInfo = {}) {
     const shortTitle = typeof publishInfo.shortTitle === "string"
       ? publishInfo.shortTitle.trim()
       : "";
+    // 多条文本详情：优先 publishInfo.descriptions（数组），
+    // 没有则把单条 description / aiDescription 当作一条，保持向后兼容。
+    const normalizeDescriptions = (value) => {
+      if (Array.isArray(value)) {
+        return value
+          .map((item) => String(item || "").trim())
+          .filter(Boolean)
+          .slice(0, 10);
+      }
+      const single = String(value || "").trim();
+      return single ? [single] : [];
+    };
+    const descriptions = normalizeDescriptions(
+      publishInfo.descriptions ||
+        (publishInfo.description
+          ? [publishInfo.description]
+          : undefined) ||
+        settings.descriptions ||
+        settings.description ||
+        settings.aiDescription ||
+        "",
+    );
+    // 兼容后续日志与上报：description 为第一条
+    const description = descriptions[0] || "";
     const sourceImages =
       Array.isArray(publishInfo.images) && publishInfo.images.length
         ? publishInfo.images
@@ -2507,6 +3253,8 @@ export async function publishToDoudian(publishInfo = {}) {
       targetCreateUrl,
       imageCount: targetImages.length,
       title,
+      descriptionCount: descriptions.length,
+      descriptionLengths: descriptions.map((item) => [...item].length),
       productCode,
       stockValue,
       fileInputStartIndex,
@@ -2987,6 +3735,38 @@ export async function publishToDoudian(publishInfo = {}) {
       logger.warn(`抖店商品详情逻辑执行失败: ${error?.message || error}`);
     }
 
+    let detailDescriptionResult = {
+      requested: descriptions.length > 0,
+      descriptionCount: descriptions.length,
+      advancedEditClicked: false,
+      createTextDetailClicked: false,
+      createdCount: 0,
+      filledCount: 0,
+      filled: false,
+      saved: false,
+      modalClosed: false,
+    };
+    if (descriptions.length === 0) {
+      logger.info("抖店商品描述逻辑：本次没有描述文案，跳过高级编辑填入");
+    } else if (!detailSectionReady) {
+      logger.warn("抖店商品描述逻辑：详情区域未就绪，跳过高级编辑填入");
+    } else {
+      try {
+        detailDescriptionResult = await fillAdvancedDetailDescription(
+          page,
+          descriptions,
+          hoverMode,
+        );
+      } catch (error) {
+        logger.warn(`抖店商品描述逻辑执行失败: ${error?.message || error}`);
+        // 弹窗可能已残留（补救也可能失败），再兜底关一次，避免遮挡后续步骤
+        await recoverOrCloseAdvancedEditModal(
+          page,
+          detailDescriptionResult.filledCount || 0,
+        ).catch(() => undefined);
+      }
+    }
+
     let productCodeFilledCount = 0;
     // 根据 skuConfig 自动生成商家编码：stickerCode-vendorProductCode 或 stickerCode
     const skuProductCodes = skuConfig.length > 0
@@ -3395,13 +4175,27 @@ export async function publishToDoudian(publishInfo = {}) {
 
     const priceFilled = priceFilledCount > 0;
 
+    const uploaded = uploadResult.uploadedPaths.length;
+    const descriptionRequired = descriptions.length > 0;
+    const descriptionOk =
+      !descriptionRequired ||
+      (!!detailDescriptionResult.saved &&
+        detailDescriptionResult.filledCount === descriptions.length &&
+        !!detailDescriptionResult.modalClosed);
+
     let publishSubmitted = false;
     let publishSuccessConfirmed = false;
     let publishSuccessSignal = "";
     let publishSuccessDetail = "";
     let publishFinalUrl = page.url();
-    try {
-      logger.info("抖店发布提交流程：准备点击“发布商品”按钮");
+    if (descriptionRequired && !descriptionOk) {
+      // 按约定：配置了描述但填写/保存未完成时，阻断发布，绝不提交半成品
+      logger.warn(
+        "抖店发布提交流程：商品描述未填写完成，按要求阻断发布，跳过提交",
+      );
+    } else {
+      try {
+        logger.info("抖店发布提交流程：准备点击“发布商品”按钮");
       const publishButton = page
         .locator("button")
         .filter({ hasText: "发布商品" })
@@ -3444,13 +4238,14 @@ export async function publishToDoudian(publishInfo = {}) {
       logger.warn(`抖店发布提交流程执行失败: ${error?.message || error}`);
       publishFinalUrl = page.url();
     }
+    }
 
-    const uploaded = uploadResult.uploadedPaths.length;
     const success =
       !!titleFilled &&
       !!mainImageActionReady &&
       uploaded > 0 &&
       !!detailSectionReady &&
+      descriptionOk &&
       !!productCodeFilled &&
       !!stockFilled &&
       !!publishSubmitted &&
@@ -3466,6 +4261,9 @@ export async function publishToDoudian(publishInfo = {}) {
     if (!mainImageActionReady) failureReasons.push("商品主图区域未准备完成");
     if (uploaded <= 0) failureReasons.push("主图未上传成功");
     if (!detailSectionReady) failureReasons.push("商品详情未处理成功");
+    if (descriptionRequired && !descriptionOk) {
+      failureReasons.push("商品描述未填写成功");
+    }
     if (!productCodeFilled) failureReasons.push("商家编码未填写成功");
     if (!stockFilled) failureReasons.push("库存未填写成功");
     if (!publishSubmitted) failureReasons.push("未点击发布商品");
@@ -3489,6 +4287,19 @@ export async function publishToDoudian(publishInfo = {}) {
         titleValue: titleFilled ? title : "",
         mainImageActionReady,
         detailSectionReady,
+        detailDescription: description,
+        detailDescriptions: descriptions,
+        detailDescriptionRequested: descriptionRequired,
+        detailDescriptionCount: descriptions.length,
+        detailDescriptionAdvancedEditClicked:
+          detailDescriptionResult.advancedEditClicked,
+        detailDescriptionCreateTextDetailClicked:
+          detailDescriptionResult.createTextDetailClicked,
+        detailDescriptionCreatedCount: detailDescriptionResult.createdCount,
+        detailDescriptionFilledCount: detailDescriptionResult.filledCount,
+        detailDescriptionFilled: detailDescriptionResult.filled,
+        detailDescriptionSaved: detailDescriptionResult.saved,
+        detailDescriptionModalClosed: detailDescriptionResult.modalClosed,
         productCode,
         productCodeFilledCount,
         productCodeFilled,

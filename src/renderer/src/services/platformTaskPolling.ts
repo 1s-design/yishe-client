@@ -68,12 +68,14 @@ const PLATFORM_TASK_SKIP_LOG_INTERVAL_MS = 30000;
 const PLATFORM_TASK_RELEASE_GRACE_MS = 2500;
 const PLATFORM_TASK_RECOVERY_INTERVAL_MS = 30000;
 /**
- * 空闲退避：连续领不到任务时拉长下次尝试间隔（服务端有任务派发时会通过
- * websocket 主动推送 executePublishTask，轮询只是兜底通道，拉长不影响接单）。
- * 领到任务或配置变化后立即恢复基础间隔。
+ * 空闲退避：连续领不到任务时略微拉长下次尝试间隔，仅用于避免 4s 空转打服务端。
+ * 注意：服务端主动派发循环（runCycle）已停用，executePublishTask 推送不会再
+ * 主动到来，轮询是唯一的接单通道。因此退避必须保守——封顶只允许 6s，保证
+ * 新任务到达后最多 6s 内被领取（之前 30s 封顶会让接单延迟长达半分钟，表现为
+ * "停很久不执行"）。领到任务后立即恢复基础间隔。
  */
-const PLATFORM_TASK_IDLE_BACKOFF_STEPS_MS = [8000, 16000, 30000];
-const PLATFORM_TASK_MAX_BACKOFF_MS = 30000;
+const PLATFORM_TASK_IDLE_BACKOFF_STEPS_MS = [4000, 6000];
+const PLATFORM_TASK_MAX_BACKOFF_MS = 6000;
 let platformTaskPollTimer: ReturnType<typeof setInterval> | null = null;
 let platformConfigSyncTimer: ReturnType<typeof setInterval> | null = null;
 let platformTaskPollInFlight = false;
@@ -96,6 +98,9 @@ function markPlatformTaskClaimIdle() {
 
 function markPlatformTaskClaimActive() {
   claimIdleStreak = 0;
+  // 退避时间窗必须一起清零，否则领到任务/收到推送后仍要等旧窗口过期才能
+  // 恢复基础间隔（30s 封顶时表现为"推送来了却仍要等半分钟"）。
+  nextPollNotBefore = 0;
 }
 
 /**
