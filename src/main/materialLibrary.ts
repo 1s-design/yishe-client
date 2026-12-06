@@ -69,8 +69,11 @@ export interface MaterialLibraryPayload {
 export interface MaterialLibraryResult {
   ok: boolean;
   msg?: string;
-  /** 命中 phash 查重，图片未上传、未入库 */
+  /** 命中 phash 查重（相同图），图片未上传、未入库 */
   duplicate?: boolean;
+  /** 命中 phash 相似图（已打标入库并提示用户） */
+  similar?: boolean;
+  similarTip?: string;
   /** 服务端新建贴纸记录的唯一 ID（uuid） */
   materialId?: string;
   /** 服务端贴纸记录的 URL（COS 直链） */
@@ -78,13 +81,25 @@ export interface MaterialLibraryResult {
 }
 
 /**
- * 入库前 phash 查重：命中相同图直接跳过上传，省掉 COS 流量。
+ * 入库前 phash 查重 + 相似图检测：命中相同图直接跳过上传，省掉 COS 流量；
+ * 命中相似图返回提示与匹配记录，入库时自动打标记。
  * 网络/服务端异常时放行——服务端 createMaterial 仍有兜底查重，不阻断采集。
  */
 async function checkPhashDuplicateOnServer(
   phash: string,
-): Promise<{ duplicate: boolean; scope?: string; materialId?: string }> {
-  const safe = { duplicate: false } as { duplicate: boolean; scope?: string; materialId?: string };
+): Promise<{
+  duplicate: boolean;
+  hasSimilar?: boolean;
+  matchType?: "exact" | "similar" | "none";
+  distance?: number | null;
+  similarity?: number;
+  scope?: string;
+  materialId?: string;
+  url?: string;
+  matches?: any[];
+  message?: string;
+}> {
+  const safe = { duplicate: false, hasSimilar: false, matchType: "none" as const };
   try {
     const { getTokenValue } = await getServerModule();
     const token = getTokenValue() || (await getCurrentAccessToken()) || "";
@@ -112,9 +127,16 @@ async function checkPhashDuplicateOnServer(
               const json = JSON.parse(raw);
               const d = json && json.data ? json.data : json;
               resolve({
-                duplicate: !!(d && d.duplicate),
+                duplicate: !!(d && (d.duplicate || d.matchType === "exact")),
+                hasSimilar: !!(d && d.hasSimilar),
+                matchType: d && d.matchType,
+                distance: d && d.distance,
+                similarity: d && d.similarity,
                 scope: d && d.scope,
                 materialId: d && d.materialId,
+                url: d && d.url,
+                matches: Array.isArray(d && d.matches) ? d.matches : [],
+                message: (d && d.message) || "",
               });
             } catch {
               resolve(safe);
@@ -296,18 +318,34 @@ export async function uploadToMaterialLibrary(
     phash = await computePhashLocal(localPath, effectiveSuffix);
   }
 
-  // 1.6 采集入库前 phash 查重：命中相同图直接丢弃，不产生 COS 流量与脏数据。
-  // 只针对采集池入库；sticker/collect_file 走原有语义，避免影响抠图产物与自媒体原料。
+  // 1.6 采集入库前 phash 查重 + 相似图检测：
+  // - 相同图（exact）：直接丢弃，不产生 COS 流量、不进采集库，并提示用户；
+  // - 相似图（similar）：允许入库但在 meta 中自动打标并提示用户。
+  let similarMetaPatch: Record<string, unknown> = {};
   if (materialTarget === "crawler_material" && phash) {
     const dup = await checkPhashDuplicateOnServer(phash);
     if (dup.duplicate) {
+      const tip = dup.message || `图库中已存在相同图片（${dup.scope || "素材库"}），已跳过采集`;
       console.log(
-        `[MaterialLibrary] 跳过重复图: phash=${phash}, 命中=${dup.scope}:${dup.materialId}, file=${fileName}`,
+        `[MaterialLibrary] 跳过重复图: phash=${phash}, 命中=${dup.scope}:${dup.materialId}, dist=${dup.distance}, file=${fileName}`,
       );
       return {
         ok: false,
         duplicate: true,
-        msg: `图片已存在（${dup.scope || "素材库"}），跳过采集`,
+        msg: tip,
+      };
+    }
+    if (dup.matchType === "similar" || dup.hasSimilar) {
+      const tip = dup.message || `图库中存在相似图片（相似度 ${dup.similarity ?? ""}%），已自动标记`;
+      console.log(
+        `[MaterialLibrary] 发现相似图并自动打标: phash=${phash}, 命中=${dup.scope}:${dup.materialId}, sim=${dup.similarity}%, file=${fileName}`,
+      );
+      similarMetaPatch = {
+        similarFlag: true,
+        similarDistance: dup.distance ?? null,
+        similarSimilarity: dup.similarity ?? null,
+        similarTip: tip,
+        similarMatches: (dup.matches || []).slice(0, 3),
       };
     }
   }
@@ -355,6 +393,7 @@ export async function uploadToMaterialLibrary(
       collectedAt: new Date().toISOString(),
       cosKey: cosResult.key,
       ...(payload?.meta || {}),
+      ...similarMetaPatch,
     };
 
     // 入库目标：sticker（图库贴纸）| collect_file（采集文件）| crawler_material（采集素材，默认）
