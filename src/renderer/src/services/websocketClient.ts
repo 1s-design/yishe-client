@@ -9510,11 +9510,24 @@ registerLocalService({
             };
           }
 
-          const pages: any[] = pagesRes.data || [];
-          const targetPage: any =
+          let pages: any[] = pagesRes.data || [];
+          let targetPage: any =
             pages.find((p: any) => String(p?.url || "").includes("jinritemai.com")) ||
             pages.find((p: any) => String(p?.url || "").startsWith("http")) ||
             pages[0];
+          if (!targetPage) {
+            await openUploaderLink(
+              "https://fxg.jinritemai.com/ffa/mshop/homepage/index",
+              profileId,
+            ).catch(() => undefined);
+            await new Promise((r) => setTimeout(r, 2500));
+            pagesRes = await getUploaderBrowserPages(profileId);
+            pages = pagesRes?.data || [];
+            targetPage =
+              pages.find((p: any) => String(p?.url || "").includes("jinritemai.com")) ||
+              pages.find((p: any) => String(p?.url || "").startsWith("http")) ||
+              pages[0];
+          }
           if (!targetPage) {
             return {
               success: false,
@@ -9723,11 +9736,24 @@ return { captured, finalUrl };
             };
           }
 
-          const pages: any[] = pagesRes.data || [];
-          const targetPage: any =
+          let pages: any[] = pagesRes.data || [];
+          let targetPage: any =
             pages.find((p: any) => String(p?.url || "").includes("jinritemai.com")) ||
             pages.find((p: any) => String(p?.url || "").startsWith("http")) ||
             pages[0];
+          if (!targetPage) {
+            await openUploaderLink(
+              "https://fxg.jinritemai.com/ffa/mshop/homepage/index",
+              profileId,
+            ).catch(() => undefined);
+            await new Promise((r) => setTimeout(r, 2500));
+            pagesRes = await getUploaderBrowserPages(profileId);
+            pages = pagesRes?.data || [];
+            targetPage =
+              pages.find((p: any) => String(p?.url || "").includes("jinritemai.com")) ||
+              pages.find((p: any) => String(p?.url || "").startsWith("http")) ||
+              pages[0];
+          }
           if (!targetPage) {
             return {
               success: false,
