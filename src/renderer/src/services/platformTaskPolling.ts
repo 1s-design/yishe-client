@@ -66,16 +66,14 @@ const PLATFORM_TASK_POLL_INTERVAL_MS = 4000;
 const PLATFORM_CONFIG_SYNC_INTERVAL_MS = 300000;
 const PLATFORM_TASK_SKIP_LOG_INTERVAL_MS = 30000;
 const PLATFORM_TASK_RELEASE_GRACE_MS = 2500;
-const PLATFORM_TASK_RECOVERY_INTERVAL_MS = 30000;
+const PLATFORM_TASK_RECOVERY_INTERVAL_MS = 120000;
+const PLATFORM_FAILURE_CONFIG_SYNC_COOLDOWN_MS = 60000;
 /**
- * 空闲退避：连续领不到任务时略微拉长下次尝试间隔，仅用于避免 4s 空转打服务端。
- * 注意：服务端主动派发循环（runCycle）已停用，executePublishTask 推送不会再
- * 主动到来，轮询是唯一的接单通道。因此退避必须保守——封顶只允许 6s，保证
- * 新任务到达后最多 6s 内被领取（之前 30s 封顶会让接单延迟长达半分钟，表现为
- * "停很久不执行"）。领到任务后立即恢复基础间隔。
+ * 自适应退避：有任务或收到推送时保持 4s 快轮询（领到任务立即重置）；
+ * 连续空手而归时按 4s -> 8s -> 15s -> 25s 阶梯降频，空闲期减少约 75% 请求。
  */
-const PLATFORM_TASK_IDLE_BACKOFF_STEPS_MS = [4000, 6000];
-const PLATFORM_TASK_MAX_BACKOFF_MS = 6000;
+const PLATFORM_TASK_IDLE_BACKOFF_STEPS_MS = [4000, 8000, 15000, 25000];
+const PLATFORM_TASK_MAX_BACKOFF_MS = 25000;
 let platformTaskPollTimer: ReturnType<typeof setInterval> | null = null;
 let platformConfigSyncTimer: ReturnType<typeof setInterval> | null = null;
 let platformTaskPollInFlight = false;
@@ -85,6 +83,7 @@ let lastSkipLogSignature = "";
 let lastSkipLogAt = 0;
 let nextPollNotBefore = 0;
 let lastRecoveryAt = 0;
+let lastFailureConfigSyncAt = 0;
 let claimIdleStreak = 0;
 
 function markPlatformTaskClaimIdle() {
@@ -508,8 +507,10 @@ async function pollPlatformTask() {
           "client-id-mismatch",
           "machine-code-mismatch",
           "target-unavailable",
-        ].includes(reason)
+        ].includes(reason) &&
+        Date.now() - lastFailureConfigSyncAt >= PLATFORM_FAILURE_CONFIG_SYNC_COOLDOWN_MS
       ) {
+        lastFailureConfigSyncAt = Date.now();
         void syncPlatformAutoDispatchConfig();
       }
       // 空闲退避：连续空手而归时拉长下次尝试，避免 4s 空转打服务端
