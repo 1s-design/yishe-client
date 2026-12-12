@@ -53,6 +53,14 @@ const DOUDIAN_PUBLISH_FAILURE_TEXT_PATTERNS = [
   "创建失败",
   "保存失败",
 ];
+const DOUDIAN_PUBLISH_BUTTON_TEXTS = [
+  "发布商品",
+  "提交商品",
+  "立即发布",
+  "确认发布",
+  "保存并发布",
+  "提交审核",
+];
 
 function toUserFriendlyPath(filePath) {
   return String(filePath || "").replace(/\\/g, "/");
@@ -2989,24 +2997,171 @@ async function checkLogin(page) {
   return await isShopPlatformLoggedIn(page, "doudian");
 }
 
+async function findAndMarkDoudianPublishButton(page, options = {}) {
+  const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 8000;
+  const deadline = Date.now() + timeoutMs;
+  let scrolledToBottom = false;
+  let lastDiagnostic = { visibleButtons: [], validationErrors: [] };
+
+  while (Date.now() <= deadline) {
+    const scan = await page
+      .evaluate((buttonTexts) => {
+        document
+          .querySelectorAll("[data-yishe-publish-submit]")
+          .forEach((node) => node.removeAttribute("data-yishe-publish-submit"));
+
+        const normalize = (value) => String(value || "").replace(/\s+/g, "");
+        const isVisible = (node) => {
+          if (!(node instanceof HTMLElement)) return false;
+          const style = window.getComputedStyle(node);
+          if (
+            style.display === "none" ||
+            style.visibility === "hidden" ||
+            style.opacity === "0"
+          ) {
+            return false;
+          }
+          const rect = node.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        };
+        const isDisabled = (node) =>
+          !!node.disabled ||
+          node.getAttribute("aria-disabled") === "true" ||
+          /disabled/i.test(String(node.className || ""));
+
+        const allNodes = Array.from(
+          document.querySelectorAll('button, [role="button"]'),
+        );
+        const visibleButtons = [];
+        const candidates = [];
+
+        for (const node of allNodes) {
+          if (!isVisible(node)) continue;
+          const text = normalize(node.textContent || "");
+          if (!text) continue;
+          const disabled = isDisabled(node);
+          const rect = node.getBoundingClientRect();
+          const cls = String(node.className || "");
+          visibleButtons.push({
+            text: text.slice(0, 30),
+            disabled,
+            y: Math.round(rect.top),
+            tag: node.tagName,
+          });
+          if (disabled) continue;
+          if (/草稿|取消|视频|预览/.test(text)) continue;
+
+          const exactIdx = buttonTexts.findIndex((t) => text === t);
+          const partialIdx =
+            exactIdx >= 0
+              ? exactIdx
+              : buttonTexts.findIndex((t) => text.includes(t));
+          if (partialIdx < 0) continue;
+
+          const isPrimary = /primary/i.test(cls) ? 1 : 0;
+          // 优先精确匹配，其次按文案优先级，再次主按钮样式与靠下位置（底栏提交按钮）
+          const score =
+            (exactIdx >= 0 ? 10000 : 5000) -
+            partialIdx * 200 +
+            isPrimary * 100 +
+            Math.min(Math.max(Math.round(rect.bottom), 0), 2000) / 20;
+          candidates.push({ node, text, cls, rect, score });
+        }
+
+        if (candidates.length > 0) {
+          candidates.sort((a, b) => b.score - a.score);
+          const winner = candidates[0];
+          winner.node.setAttribute("data-yishe-publish-submit", "1");
+          return {
+            found: true,
+            text: winner.text,
+            tag: winner.node.tagName,
+            y: Math.round(winner.rect.top),
+            candidateCount: candidates.length,
+          };
+        }
+
+        const errorNodes = Array.from(
+          document.querySelectorAll(
+            '[class*="error"], [class*="Error"], .arco-form-message, .semi-form-field-error-message, .ant-form-item-explain-error',
+          ),
+        );
+        const validationErrors = Array.from(
+          new Set(
+            errorNodes
+              .filter(isVisible)
+              .map((n) => normalize(n.textContent || "").slice(0, 80))
+              .filter(Boolean),
+          ),
+        ).slice(0, 8);
+
+        return {
+          found: false,
+          visibleButtons: visibleButtons.slice(-20),
+          validationErrors,
+        };
+      }, DOUDIAN_PUBLISH_BUTTON_TEXTS)
+      .catch(() => ({ found: false, visibleButtons: [], validationErrors: [] }));
+
+    if (scan?.found) {
+      return scan;
+    }
+    lastDiagnostic = scan || lastDiagnostic;
+
+    if (!scrolledToBottom) {
+      scrolledToBottom = true;
+      await page
+        .evaluate(() => {
+          window.scrollTo(0, document.body?.scrollHeight || 99999);
+        })
+        .catch(() => undefined);
+    }
+    await page.waitForTimeout(300);
+  }
+
+  return { found: false, ...lastDiagnostic };
+}
+
 async function collectDoudianPublishSignals(page) {
   try {
     return await page.evaluate(
-      ({ successPatterns, failurePatterns }) => {
+      ({ successPatterns, failurePatterns, buttonTexts }) => {
         const normalize = (value) => String(value || "").replace(/\s+/g, "");
         const bodyText = normalize(document.body?.innerText || "");
-        const buttons = Array.from(document.querySelectorAll("button")).map(
-          (button) => ({
-            text: normalize(button.textContent || ""),
-            visible: !!button.offsetParent,
-            disabled:
-              !!button.disabled ||
-              button.getAttribute("aria-disabled") === "true",
-          }),
-        );
-        const publishButton = buttons.find((item) =>
-          item.text.includes("发布商品"),
-        );
+        const isVisible = (node) => {
+          if (!(node instanceof HTMLElement)) return false;
+          const style = window.getComputedStyle(node);
+          if (
+            style.display === "none" ||
+            style.visibility === "hidden" ||
+            style.opacity === "0"
+          ) {
+            return false;
+          }
+          const rect = node.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        };
+        const buttons = Array.from(
+          document.querySelectorAll('button, [role="button"]'),
+        ).map((button) => ({
+          text: normalize(button.textContent || ""),
+          visible: isVisible(button),
+          disabled:
+            !!button.disabled ||
+            button.getAttribute("aria-disabled") === "true",
+        }));
+        const publishButton =
+          buttons.find(
+            (item) =>
+              item.visible &&
+              !/草稿|取消|视频|预览/.test(item.text) &&
+              buttonTexts.some((t) => item.text.includes(t)),
+          ) ||
+          buttons.find(
+            (item) =>
+              !/草稿|取消|视频|预览/.test(item.text) &&
+              buttonTexts.some((t) => item.text.includes(t)),
+          );
 
         return {
           matchedSuccessPatterns: successPatterns.filter((pattern) =>
@@ -3023,6 +3178,7 @@ async function collectDoudianPublishSignals(page) {
       {
         successPatterns: DOUDIAN_PUBLISH_SUCCESS_TEXT_PATTERNS,
         failurePatterns: DOUDIAN_PUBLISH_FAILURE_TEXT_PATTERNS,
+        buttonTexts: DOUDIAN_PUBLISH_BUTTON_TEXTS,
       },
     );
   } catch (error) {
@@ -4195,31 +4351,61 @@ export async function publishToDoudian(publishInfo = {}) {
       );
     } else {
       try {
-        logger.info("抖店发布提交流程：准备点击“发布商品”按钮");
-      const publishButton = page
-        .locator("button")
-        .filter({ hasText: "发布商品" })
-        .first();
-      await publishButton.waitFor({ timeout: 5000, state: "visible" });
-      await publishButton.scrollIntoViewIfNeeded().catch(() => undefined);
-      await page.waitForTimeout(200);
-      const publishBaselineSignals = await collectDoudianPublishSignals(page);
-      await clickWithFallback(
-        publishButton,
-        () =>
-          page.evaluate(() => {
-            const buttons = Array.from(document.querySelectorAll("button"));
-            const target = buttons.find((button) =>
-              String(button.textContent || "").includes("发布商品"),
-            );
-            if (!(target instanceof HTMLElement)) return false;
-            target.click();
-            return true;
-          }),
-        "抖店发布提交流程：已点击“发布商品”按钮",
-        "抖店发布提交流程：已使用JS点击“发布商品”按钮",
-      );
-      publishSubmitted = true;
+        logger.info("抖店发布提交流程：准备定位可见的发布提交按钮");
+        const markedPublishBtn = await findAndMarkDoudianPublishButton(page, {
+          timeoutMs: 8000,
+        });
+        if (!markedPublishBtn.found) {
+          logger.warn(
+            `抖店发布提交流程：未找到可见的发布提交按钮，可见按钮=${JSON.stringify(markedPublishBtn.visibleButtons || [])}，校验错误=${JSON.stringify(markedPublishBtn.validationErrors || [])}`,
+          );
+          throw new Error("未找到可见的发布提交按钮");
+        }
+        logger.info(
+          `抖店发布提交流程：已定位提交按钮 text="${markedPublishBtn.text}" tag=${markedPublishBtn.tag} y=${markedPublishBtn.y} candidates=${markedPublishBtn.candidateCount}`,
+        );
+        const publishButton = page
+          .locator('[data-yishe-publish-submit="1"]')
+          .first();
+        await publishButton.scrollIntoViewIfNeeded().catch(() => undefined);
+        await page.waitForTimeout(200);
+        const publishBaselineSignals = await collectDoudianPublishSignals(page);
+        await clickWithFallback(
+          publishButton,
+          () =>
+            page.evaluate(() => {
+              const target = document.querySelector(
+                '[data-yishe-publish-submit="1"]',
+              );
+              if (!(target instanceof HTMLElement)) return false;
+              target.scrollIntoView({
+                block: "center",
+                inline: "center",
+                behavior: "instant",
+              });
+              const rect = target.getBoundingClientRect();
+              const eventInit = {
+                bubbles: true,
+                cancelable: true,
+                view: window,
+                clientX: rect.left + rect.width / 2,
+                clientY: rect.top + rect.height / 2,
+              };
+              [
+                "pointerdown",
+                "mousedown",
+                "pointerup",
+                "mouseup",
+                "click",
+              ].forEach((type) =>
+                target.dispatchEvent(new MouseEvent(type, eventInit)),
+              );
+              return true;
+            }),
+          `抖店发布提交流程：已点击“${markedPublishBtn.text}”按钮`,
+          `抖店发布提交流程：已使用JS点击“${markedPublishBtn.text}”按钮`,
+        );
+        publishSubmitted = true;
       logger.info("抖店发布提交流程：已提交发布，开始多信号确认发布结果");
       const publishConfirmation = await waitForDoudianPublishConfirmation(
         page,
