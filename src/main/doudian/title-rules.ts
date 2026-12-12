@@ -21,6 +21,8 @@ export interface DoudianStoreProduct {
   stockNum: number;
   sellNum: number;
   suggestSeoTitleWords: string[];
+  createTime?: number;
+  isOver30Days?: boolean;
   associatedRecords?: DoudianLedgerEntry[];
 }
 
@@ -37,6 +39,9 @@ export interface DoudianCandidateClue {
   thirdCid: number;
   categoryPath: string[];
   searchHeatRange: string;
+  searchCount?: number;
+  gmvGrowthRange?: string;
+  gmvGrowthRate?: number;
   payAmountRange: string;
   profitNames: string[];
   labelNames: string[];
@@ -59,6 +64,9 @@ export interface DoudianAssociateCandidate {
   brandLabel: string;
   categoryPath: string;
   searchHeatRange: string;
+  searchCount?: number;
+  gmvGrowthRange?: string;
+  gmvGrowthRate?: number;
   profitNames: string[];
   requiredWords: string[];
   missingBeforeWords: string[];
@@ -220,23 +228,70 @@ export function buildFallbackTitle(
   return `${head}${must}`.trim();
 }
 
-// ============ 本地 JSON 防重台账 & 商机黑名单 ============
+// ============ 本地 JSON 防重台账 & 商机黑名单（按 profileId 分环境隔离，兼容老文件自动迁移） ============
 
 function getUserDataDir(): string {
   return app?.getPath ? app.getPath("userData") : "/tmp";
 }
 
-function getLedgerFilePath(): string {
-  return path.join(getUserDataDir(), "doudian-opportunity-ledger.json");
+function sanitizeProfileSuffix(profileId?: string): string {
+  const raw = String(profileId || "").trim();
+  if (!raw || raw === "default") return "";
+  return raw.replace(/[^a-zA-Z0-9._-]/g, "_");
 }
 
-function getBlacklistFilePath(): string {
-  return path.join(getUserDataDir(), "doudian-clue-blacklist.json");
-}
-
-export function readDoudianLedger(): DoudianLedgerEntry[] {
+let cachedLegacyProfileId: string | null | undefined;
+function getLegacyStateProfileId(): string | null {
+  if (cachedLegacyProfileId !== undefined) return cachedLegacyProfileId;
   try {
-    const file = getLedgerFilePath();
+    const legacyStateFile = path.join(getUserDataDir(), "doudian-associate-runner-state.json");
+    if (!fs.existsSync(legacyStateFile)) {
+      cachedLegacyProfileId = null;
+      return null;
+    }
+    const parsed = JSON.parse(fs.readFileSync(legacyStateFile, "utf-8"));
+    const pid = String(parsed?.config?.profileId || "").trim();
+    cachedLegacyProfileId = pid || null;
+    return cachedLegacyProfileId;
+  } catch {
+    cachedLegacyProfileId = null;
+    return null;
+  }
+}
+
+function resolveProfileFile(baseName: string, profileId?: string): string {
+  const dir = getUserDataDir();
+  const legacyFile = path.join(dir, `${baseName}.json`);
+  const suffix = sanitizeProfileSuffix(profileId);
+  if (!suffix) return legacyFile;
+
+  const profileFile = path.join(dir, `${baseName}.${suffix}.json`);
+  // 首次按 profileId 读取时：若新文件尚不存在、且该 profileId 正是旧版单实例跑过的环境，则自动迁移老数据
+  if (!fs.existsSync(profileFile) && fs.existsSync(legacyFile)) {
+    const legacyPid = getLegacyStateProfileId();
+    if (legacyPid && sanitizeProfileSuffix(legacyPid) === suffix) {
+      try {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.copyFileSync(legacyFile, profileFile);
+      } catch {
+        return legacyFile;
+      }
+    }
+  }
+  return profileFile;
+}
+
+function getLedgerFilePath(profileId?: string): string {
+  return resolveProfileFile("doudian-opportunity-ledger", profileId);
+}
+
+function getBlacklistFilePath(profileId?: string): string {
+  return resolveProfileFile("doudian-clue-blacklist", profileId);
+}
+
+export function readDoudianLedger(profileId?: string): DoudianLedgerEntry[] {
+  try {
+    const file = getLedgerFilePath(profileId);
     if (!fs.existsSync(file)) return [];
     const parsed = JSON.parse(fs.readFileSync(file, "utf-8"));
     return Array.isArray(parsed) ? parsed : [];
@@ -245,12 +300,12 @@ export function readDoudianLedger(): DoudianLedgerEntry[] {
   }
 }
 
-export function appendDoudianLedger(entry: DoudianLedgerEntry): void {
+export function appendDoudianLedger(entry: DoudianLedgerEntry, profileId?: string): void {
   try {
-    const list = readDoudianLedger();
+    const list = readDoudianLedger(profileId);
     list.unshift(entry);
     const trimmed = list.slice(0, 10000);
-    const file = getLedgerFilePath();
+    const file = getLedgerFilePath(profileId);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify(trimmed, null, 2), "utf-8");
   } catch (err) {
@@ -271,10 +326,11 @@ export function updateDoudianLedgerAudit(
     auditReason?: string;
     auditedAt?: string;
   }>,
+  profileId?: string,
 ): number {
   if (!records.length) return 0;
   try {
-    const list = readDoudianLedger();
+    const list = readDoudianLedger(profileId);
     type Rec = { auditStatus: "passed" | "rejected" | "pending"; auditReason?: string; auditedAt?: string };
     const byKey = new Map<string, Rec>();
     const byProduct = new Map<string, Rec[]>();
@@ -308,7 +364,7 @@ export function updateDoudianLedgerAudit(
       hit++;
     }
     if (hit > 0) {
-      const file = getLedgerFilePath();
+      const file = getLedgerFilePath(profileId);
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, JSON.stringify(list.slice(0, 10000), null, 2), "utf-8");
     }
@@ -319,17 +375,17 @@ export function updateDoudianLedgerAudit(
   }
 }
 
-export function removeDoudianClueBlacklist(names: string[]): number {
+export function removeDoudianClueBlacklist(names: string[], profileId?: string): number {
   const targets = new Set(
     names.map((n) => String(n || "").trim().toLowerCase()).filter(Boolean),
   );
   if (targets.size === 0) return 0;
   try {
-    const existing = readDoudianClueBlacklist();
+    const existing = readDoudianClueBlacklist(profileId);
     const kept = existing.filter((e) => !targets.has(String(e.clueName || "").trim().toLowerCase()));
     const removed = existing.length - kept.length;
     if (removed > 0) {
-      const file = getBlacklistFilePath();
+      const file = getBlacklistFilePath(profileId);
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, JSON.stringify(kept, null, 2), "utf-8");
     }
@@ -340,9 +396,9 @@ export function removeDoudianClueBlacklist(names: string[]): number {
   }
 }
 
-export function readDoudianClueBlacklist(): DoudianClueBlacklistEntry[] {
+export function readDoudianClueBlacklist(profileId?: string): DoudianClueBlacklistEntry[] {
   try {
-    const file = getBlacklistFilePath();
+    const file = getBlacklistFilePath(profileId);
     if (!fs.existsSync(file)) return [];
     const parsed = JSON.parse(fs.readFileSync(file, "utf-8"));
     return Array.isArray(parsed) ? parsed : [];
@@ -351,10 +407,13 @@ export function readDoudianClueBlacklist(): DoudianClueBlacklistEntry[] {
   }
 }
 
-export function addDoudianClueBlacklist(entries: DoudianClueBlacklistEntry[]): number {
+export function addDoudianClueBlacklist(
+  entries: DoudianClueBlacklistEntry[],
+  profileId?: string,
+): number {
   if (!entries.length) return 0;
   try {
-    const existing = readDoudianClueBlacklist();
+    const existing = readDoudianClueBlacklist(profileId);
     const seen = new Set(existing.map((e) => `${e.clueId || ""}:${e.clueName.toLowerCase()}`));
     let added = 0;
     for (const item of entries) {
@@ -372,7 +431,7 @@ export function addDoudianClueBlacklist(entries: DoudianClueBlacklistEntry[]): n
       added++;
     }
     if (added > 0) {
-      const file = getBlacklistFilePath();
+      const file = getBlacklistFilePath(profileId);
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, JSON.stringify(existing.slice(0, 2000), null, 2), "utf-8");
     }
@@ -758,34 +817,7 @@ export function extractDeterministicKeywords(product: {
   }
   stripped = stripped.replace(/[\s\-_/|·,，、。!！?？【】\[\]()（）]+/g, " ").trim();
 
-  const titleChunks: string[] = [];
-  for (const rawSeg of stripped.split(/\s+/).map((s) => s.trim()).filter((s) => s.length >= 2)) {
-    if (rawSeg.length <= 8) {
-      titleChunks.push(rawSeg);
-    } else {
-      // 连续无空格中文长标题：取头部 4 字核心卖点 + 中段 4 字卖点
-      titleChunks.push(rawSeg.slice(0, 4));
-      if (rawSeg.length >= 8) titleChunks.push(rawSeg.slice(4, 8));
-    }
-  }
-
-  // 3. 优先利用平台给该商品推荐的真实热搜词（过滤纯泛词与裸品类词，全品类通用）
-  if (Array.isArray(product.suggestSeoTitleWords)) {
-    for (const sw of product.suggestSeoTitleWords) {
-      if (out.length >= 2) break;
-      const clean = String(sw || "").trim();
-      if (
-        clean.length >= 3 &&
-        clean.length <= 12 &&
-        clean.toLowerCase() !== coreNoun.toLowerCase() &&
-        !isOverlyGenericClue(clean, coreNoun)
-      ) {
-        push(clean);
-      }
-    }
-  }
-
-  // 4. 结合标题命中的具体主题词与动态切出的卖点片段 + 品类词
+  // 3. 优先提取标题命中的真实具体题材词 + 品类词（高命中、绝不乱截断）
   const matchedThemes: string[] = [];
   for (const theme of POD_PRINT_THEMES) {
     if (title.includes(theme) && !matchedThemes.some((t) => t.includes(theme))) {
@@ -798,19 +830,14 @@ export function extractDeterministicKeywords(product: {
     if (coreNoun && !theme.includes(coreNoun)) push(`${theme}${coreNoun}`);
     else push(theme);
   }
-  for (const chunk of titleChunks) {
-    if (out.length >= 3) break;
-    const lead = chunk.length > 5 ? chunk.slice(0, 4) : chunk;
-    if (coreNoun && !lead.includes(coreNoun)) push(`${lead}${coreNoun}`);
-    else push(lead);
-  }
 
-  // 5. 补齐标题里真实出现的场景/风格/人群词 + 品类词
+  // 4. 提取标题里真实出现的成熟场景/风格/人群词 + 品类词（抖店商机库命中率最高）
   const SCENE_STYLE_WORDS = [
-    "生日礼物", "送女生", "送男生", "送朋友", "礼物", "情侣", "女生", "男生",
     "二次元", "动漫", "卡通", "可爱", "治愈系", "治愈", "电竞", "游戏",
-    "国潮", "国风", "新中式", "水墨", "复古", "油画", "创意", "搞笑", "搞怪",
-    "高颜值", "个性", "简约", "办公", "加长", "超大号", "大号", "加厚",
+    "国潮", "国风", "新中式", "水墨", "复古", "油画", "文艺", "ins风", "简约", "极简",
+    "搞笑", "搞怪", "创意", "高颜值", "个性", "小众", "暗黑", "赛博",
+    "女生", "男生", "情侣", "生日礼物", "伴手礼", "送女生", "送男生", "送朋友", "礼物",
+    "程序员", "快捷键", "办公", "桌搭", "大容量", "加长", "超大号", "大号", "加厚",
     "入户", "玄关", "浴室", "防滑", "吸水",
   ];
   if (coreNoun) {
@@ -822,7 +849,158 @@ export function extractDeterministicKeywords(product: {
     }
   }
 
+  // 5. 兜底使用平台热搜词（必须带品类词，避免搜「大容量」「芝麻街」这类裸词导致类目跑偏或品牌全滤）
+  if (out.length < 3 && Array.isArray(product.suggestSeoTitleWords)) {
+    for (const sw of product.suggestSeoTitleWords) {
+      if (out.length >= 3) break;
+      const clean = String(sw || "").trim();
+      if (clean.length < 2 || clean.length > 8) continue;
+      if (clean.toLowerCase() === coreNoun.toLowerCase()) continue;
+      // 跳过无品类词且标题本身并不包含的无关 IP/噪点词（如「芝麻街」）
+      if (!title.includes(clean) && (!coreNoun || !clean.includes(coreNoun))) continue;
+      const candidate = coreNoun && !clean.includes(coreNoun) ? `${clean}${coreNoun}` : clean;
+      if (!isOverlyGenericClue(candidate, coreNoun)) {
+        push(candidate);
+      }
+    }
+  }
+
+  // 6. 仅当以上都不足 2 个词时，才取长度合适的完整卖点词段（禁止硬截断生造「治愈系水马克杯」类废词）
+  if (out.length < 2) {
+    const cleanSegs = stripped
+      .split(/\s+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 2 && s.length <= 4);
+    for (const seg of cleanSegs) {
+      if (out.length >= 2) break;
+      if (coreNoun && !seg.includes(coreNoun)) push(`${seg}${coreNoun}`);
+      else push(seg);
+    }
+  }
+
   return out.slice(0, 3);
+}
+
+/**
+ * 解析中文数量/区间字符串（如 "1万-5万"、"5000-1万"、"100万+"、"3.2w"、"8500"）为可比较的数值（区间取中值）。
+ */
+export function parseChineseRangeValue(raw: string | number | undefined | null): number {
+  if (typeof raw === "number") return Number.isFinite(raw) ? raw : 0;
+  const text = String(raw || "").replace(/,/g, "").trim();
+  if (!text) return 0;
+  const matches = Array.from(text.matchAll(/(\d+(?:\.\d+)?)\s*(亿|万|千|w|W|k|K)?/g));
+  if (matches.length === 0) return 0;
+  const toNum = (m: RegExpMatchArray): number => {
+    const base = parseFloat(m[1]);
+    if (!Number.isFinite(base)) return 0;
+    const unit = (m[2] || "").toLowerCase();
+    if (unit === "亿") return base * 100_000_000;
+    if (unit === "万" || unit === "w") return base * 10_000;
+    if (unit === "千" || unit === "k") return base * 1_000;
+    return base;
+  };
+  if (matches.length >= 2) {
+    return (toNum(matches[0]) + toNum(matches[1])) / 2;
+  }
+  return toNum(matches[0]);
+}
+
+/**
+ * 解析成交增速（如 "+120%"、"80%-150%"、">500%"、"-15%"、"飙升" 或小数比例 1.25）为百分比数值（如 120 表示 120%）。
+ */
+export function parseGrowthRatePercent(raw: string | number | undefined | null): number {
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw)) return 0;
+    // 抖店部分接口返回小数比例（如 1.25 表示 +125%，0.35 表示 +35%），仅当非整数且绝对值 <= 10 时按比例换算
+    if (raw !== 0 && !Number.isInteger(raw) && Math.abs(raw) <= 10) {
+      return Math.round(raw * 1000) / 10;
+    }
+    return raw;
+  }
+  const text = String(raw || "").replace(/,/g, "").trim();
+  if (!text) return 0;
+  if (/飙升|暴涨|高增/.test(text) && !/\d/.test(text)) return 200;
+  const matches = Array.from(text.matchAll(/([+-]?\d+(?:\.\d+)?)\s*(%|倍)?/g));
+  if (matches.length === 0) return 0;
+  const toPct = (m: RegExpMatchArray): number => {
+    const base = parseFloat(m[1]);
+    if (!Number.isFinite(base)) return 0;
+    if (m[2] === "倍") return base * 100;
+    return base;
+  };
+  if (matches.length >= 2) {
+    return (toPct(matches[0]) + toPct(matches[1])) / 2;
+  }
+  return toPct(matches[0]);
+}
+
+/**
+ * 商机流量与增长指标综合加分（搜索次数 + 成交增速）：
+ * - 在类目兼容、无硬冲突的前提下，优先选中「高搜索次数 + 高成交增速」的优质商机
+ * - 最高加分约 +105（搜索次数最高 +45、成交增速最高 +45、双高协同 +15）
+ */
+export function calcOpportunityMetricsScore(clue: {
+  searchCount?: number;
+  searchHeatRange?: string;
+  gmvGrowthRate?: number;
+  gmvGrowthRange?: string;
+  payAmountRange?: string;
+}): number {
+  const searchVal = Math.max(
+    typeof clue.searchCount === "number" && Number.isFinite(clue.searchCount) ? clue.searchCount : 0,
+    parseChineseRangeValue(clue.searchHeatRange),
+  );
+  const growthPct =
+    typeof clue.gmvGrowthRate === "number" && Number.isFinite(clue.gmvGrowthRate) && clue.gmvGrowthRate !== 0
+      ? parseGrowthRatePercent(clue.gmvGrowthRate)
+      : parseGrowthRatePercent(clue.gmvGrowthRange);
+
+  let score = 0;
+  if (searchVal >= 100_000) score += 45;
+  else if (searchVal >= 50_000) score += 38;
+  else if (searchVal >= 10_000) score += 30;
+  else if (searchVal >= 5_000) score += 22;
+  else if (searchVal >= 1_000) score += 14;
+  else if (searchVal >= 300) score += 7;
+
+  if (growthPct >= 200) score += 45;
+  else if (growthPct >= 100) score += 36;
+  else if (growthPct >= 50) score += 26;
+  else if (growthPct >= 20) score += 16;
+  else if (growthPct > 0) score += 8;
+  else if (growthPct < 0) score -= 10;
+
+  // 双高协同加分：搜索量和成交增速都高，直接拉到最前排
+  if (searchVal >= 5_000 && growthPct >= 50) {
+    score += 15;
+  }
+
+  // 兜底：若接口未返回搜索/增速，但有成交额区间，则给少量参考分
+  if (score === 0 && clue.payAmountRange) {
+    const payVal = parseChineseRangeValue(clue.payAmountRange);
+    if (payVal >= 10_000) score += 8;
+    else if (payVal >= 1_000) score += 4;
+  }
+
+  return score;
+}
+
+export function formatOpportunityMetricsSummary(clue: {
+  searchCount?: number;
+  searchHeatRange?: string;
+  gmvGrowthRate?: number;
+  gmvGrowthRange?: string;
+}): string {
+  const parts: string[] = [];
+  const searchText = String(clue.searchHeatRange || "").trim() || (clue.searchCount ? String(clue.searchCount) : "");
+  const growthText =
+    String(clue.gmvGrowthRange || "").trim() ||
+    (typeof clue.gmvGrowthRate === "number" && clue.gmvGrowthRate !== 0
+      ? `${clue.gmvGrowthRate > 0 ? "+" : ""}${parseGrowthRatePercent(clue.gmvGrowthRate)}%`
+      : "");
+  if (searchText) parts.push(`搜索:${searchText}`);
+  if (growthText) parts.push(`增速:${growthText}`);
+  return parts.join(" ");
 }
 
 /**
@@ -868,9 +1046,12 @@ function evaluateDeterministicPick(
   // 动态印花主题/风格重合度加权：精准主题商机（如油画/复古/国风山水/二次元/女生）永远排在前面
   const themeScore = calcThemeOverlapScore(orig, clue.name);
 
+  const metricsScore = calcOpportunityMetricsScore(clue);
+  const metricsTag = formatOpportunityMetricsSummary(clue);
   const baseScore =
     (exactLeafMatch ? 100 : sameTopCat ? 40 : -60) +
     themeScore +
+    metricsScore +
     clue.profitNames.length * 15 +
     (ledgerSet.has(`${product.productId}:${clue.clueId}`) ? -200 : 0);
 
@@ -888,12 +1069,15 @@ function evaluateDeterministicPick(
           brandLabel: "",
           categoryPath: clue.categoryPath.join(">"),
           searchHeatRange: clue.searchHeatRange,
+          searchCount: clue.searchCount,
+          gmvGrowthRange: clue.gmvGrowthRange,
+          gmvGrowthRate: clue.gmvGrowthRate,
           profitNames: clue.profitNames,
           requiredWords: clue.requiredWords,
           missingBeforeWords: [],
           newTitle: orig,
           usedHotWords: [],
-          reason: exactLeafMatch ? "规则优选：叶子类目一致且原标题全含必填词（极高过审率）" : "规则优选：原标题已全含必填词，零改标高过审率",
+          reason: (exactLeafMatch ? "规则优选：叶子类目一致且原标题全含必填词（极高过审率）" : "规则优选：原标题已全含必填词，零改标高过审率") + (metricsTag ? ` [${metricsTag}]` : ""),
           validation,
           alreadyAssociated: ledgerSet.has(`${product.productId}:${clue.clueId}`),
           decisionSource: "rule",
@@ -931,12 +1115,15 @@ function evaluateDeterministicPick(
             brandLabel: "",
             categoryPath: clue.categoryPath.join(">"),
             searchHeatRange: clue.searchHeatRange,
+            searchCount: clue.searchCount,
+            gmvGrowthRange: clue.gmvGrowthRange,
+            gmvGrowthRate: clue.gmvGrowthRate,
             profitNames: clue.profitNames,
             requiredWords: clue.requiredWords,
             missingBeforeWords: missing,
             newTitle: candidateTitle,
             usedHotWords: missing.filter((w) => seoSet.has(w.toLowerCase())),
-            reason: `规则优选：原标题前置，末尾补充「${missing.join("、")}」`,
+            reason: `规则优选：原标题前置，末尾补充「${missing.join("、")}」${metricsTag ? ` [${metricsTag}]` : ""}`,
             validation,
             alreadyAssociated: ledgerSet.has(`${product.productId}:${clue.clueId}`),
             decisionSource: "rule",
@@ -1079,15 +1266,19 @@ function buildCategoryBroadKeywords(product: { productTitle: string; categoryPat
     if (/二次元|动漫|漫画/.test(title)) broad.push("二次元鼠标垫", "二次元键盘垫");
     if (/国风|国潮|水墨|新中式|古风|书法|山水/.test(title)) broad.push("国风鼠标垫", "国潮鼠标垫");
     if (/油画|风景|田园|水彩|古典|莫奈|梵高/.test(title)) broad.push("油画鼠标垫", "复古鼠标垫");
-    if (/文艺|复古|ins|法式|北欧|极简/.test(title)) broad.push("复古鼠标垫", "文艺鼠标垫");
+    if (/文艺|复古|ins|法式|北欧|极简|简约/.test(title)) broad.push("复古鼠标垫", "ins风鼠标垫");
     if (/可爱|治愈|卡通|萌宠|猫咪|柴犬|水豚|狐狸|小熊|女生|闺蜜/.test(title)) broad.push("可爱鼠标垫", "女生鼠标垫");
     if (/程序员|速查表|代码|快捷键|极客|码农/.test(title)) broad.push("程序员鼠标垫", "快捷键鼠标垫");
-    if (/电竞|游戏|机甲|赛博|暗黑|巨龙/.test(title)) broad.push("电竞鼠标垫");
+    if (/电竞|游戏|机甲|赛博|暗黑|巨龙|男生/.test(title)) broad.push("电竞鼠标垫", "游戏鼠标垫", "男生鼠标垫");
+    if (/桌搭|办公|加长|超大号/.test(title)) broad.push("桌搭鼠标垫");
   } else if (/马克杯|陶瓷杯|咖啡杯|水杯/.test(text)) {
     if (/二次元|动漫|漫画/.test(title)) broad.push("动漫马克杯", "二次元马克杯");
     if (/搞笑|搞怪|整蛊|表情包|打工人|摸鱼/.test(title)) broad.push("搞笑马克杯", "搞怪马克杯");
-    if (/女生|闺蜜|生日|礼物|情侣|高颜值|可爱/.test(title)) broad.push("生日礼物马克杯", "女生马克杯");
-    if (/复古|国风|新中式|油画|水墨/.test(title)) broad.push("复古马克杯", "国风马克杯");
+    if (/可爱|治愈|卡通|猫咪|萌宠|小熊|鲸鱼/.test(title)) broad.push("可爱马克杯", "治愈系马克杯");
+    if (/女生|闺蜜|生日|礼物|伴手礼|情侣|高颜值/.test(title)) broad.push("女生马克杯", "生日礼物马克杯", "高颜值马克杯");
+    if (/男生|男友|酷黑|暗黑|机车|极客|程序员/.test(title)) broad.push("男生马克杯", "创意马克杯");
+    if (/复古|国风|新中式|油画|水墨|玫瑰|花卉/.test(title)) broad.push("复古马克杯", "国风马克杯");
+    if (/简约|极简|ins|小众|文艺|办公|咖啡/.test(title)) broad.push("ins风马克杯", "简约马克杯", "办公马克杯");
   } else if (/硅藻泥地垫|地垫|门垫|脚垫|床边垫/.test(text)) {
     if (/新中式|国风|国潮|水墨|山水|青花|牡丹|龙/.test(title)) broad.push("新中式地垫", "国风地垫");
     if (/复古|法式|波西米亚|油画|花/.test(title)) broad.push("复古地垫", "法式地垫");
@@ -1117,11 +1308,13 @@ function enrichProductKeywords(product: DoudianStoreProduct, baseKws: string[]):
   return out.slice(0, 4);
 }
 
-// 跨页复用缓存：相同标题骨架+叶子类目 2 小时内免重复调 AI 提词；被 AI 判为泛词/隐性品牌的商机 60 分钟全店直拦
-const KEYWORD_CACHE_TTL_MS = 2 * 60 * 60 * 1000;
-const BAD_CLUE_CACHE_TTL_MS = 60 * 60 * 1000;
+// 跨页/跨店复用缓存：6 小时提词缓存 + 4 小时坏商机直拦 + 6 小时已验证安全商机白名单（极省 Token）
+const KEYWORD_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const BAD_CLUE_CACHE_TTL_MS = 4 * 60 * 60 * 1000;
+const GOOD_CLUE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const keywordExtractCache = new Map<string, { at: number; keywords: string[] }>();
 const badClueVerdictCache = new Map<number, { at: number; reason: string }>();
+const goodClueVerdictCache = new Map<string, number>();
 
 export function isClueCachedBad(clueId: number): boolean {
   const hit = badClueVerdictCache.get(Number(clueId));
@@ -1178,7 +1371,12 @@ export async function extractKeywordsForProducts(
         (w) => w.toLowerCase() !== leaf && !isOverlyGenericClue(w, leaf),
       );
       merged[p.productId] = fallback;
-      uncached.push(p);
+      // 极省策略：smart 模式下若本地规则已提取出 >=2 个有效短词，直接 0 Token 复用并缓存，只有冷门/复杂标题才调 AI 提词
+      if (aiMode === "smart" && fallback.length >= 2) {
+        keywordExtractCache.set(key, { at: now, keywords: fallback.slice(0, 3) });
+      } else {
+        uncached.push(p);
+      }
     }
   }
 
@@ -1303,6 +1501,7 @@ export async function judgeCandidatesBatchForPage(params: {
       if (missing.length === 0) {
         const v = validateDoudianTitle(cleanTitle, c.requiredWords);
         if (v.ok) {
+          const mTag = formatOpportunityMetricsSummary(c);
           directPicks.push({
             clueId: c.clueId,
             clueName: c.name,
@@ -1310,12 +1509,15 @@ export async function judgeCandidatesBatchForPage(params: {
             brandLabel: "",
             categoryPath: c.categoryPath.join(">"),
             searchHeatRange: c.searchHeatRange,
+            searchCount: c.searchCount,
+            gmvGrowthRange: c.gmvGrowthRange,
+            gmvGrowthRate: c.gmvGrowthRate,
             profitNames: c.profitNames,
             requiredWords: c.requiredWords,
             missingBeforeWords: [],
             newTitle: cleanTitle,
             usedHotWords: [],
-            reason: "规则直通：叶子类目一致且原标题全含商机词",
+            reason: `规则直通：叶子类目一致且原标题全含商机词${mTag ? ` [${mTag}]` : ""}`,
             validation: v,
             alreadyAssociated: false,
             decisionSource: "rule",
@@ -1323,7 +1525,45 @@ export async function judgeCandidatesBatchForPage(params: {
           continue;
         }
       }
-      if (needJudge.length < 8) {
+      // 极省策略 Tier 2：仅缺 1~2 个安全词（原标题语义已含或属于通用安全修饰词）且无主体冲突，直接 0 Token 规则直通
+      const goodKey = `${leafCat}::${c.clueId}`;
+      const cachedGoodAt = goodClueVerdictCache.get(goodKey) || 0;
+      const isCachedGood = cachedGoodAt > 0 && Date.now() - cachedGoodAt < GOOD_CLUE_CACHE_TTL_MS;
+      const themeScore = calcThemeOverlapScore(cleanTitle, c.name);
+      const safeByRule =
+        !hasUnmatchedSubjectWord(cleanTitle, c.requiredWords) &&
+        ((missing.length >= 1 && missing.length <= 2 && missing.every((w) => isWordSafeForTitle(cleanTitle, w))) ||
+          (isCachedGood && themeScore >= 20));
+      if (safeByRule) {
+        const title = buildFallbackTitle(cleanTitle, c.requiredWords);
+        const v = validateDoudianTitle(title, c.requiredWords);
+        if (v.ok) {
+          const mTag = formatOpportunityMetricsSummary(c);
+          directPicks.push({
+            clueId: c.clueId,
+            clueName: c.name,
+            isBrandClue: false,
+            brandLabel: "",
+            categoryPath: c.categoryPath.join(">"),
+            searchHeatRange: c.searchHeatRange,
+            searchCount: c.searchCount,
+            gmvGrowthRange: c.gmvGrowthRange,
+            gmvGrowthRate: c.gmvGrowthRate,
+            profitNames: c.profitNames,
+            requiredWords: c.requiredWords,
+            missingBeforeWords: missing,
+            newTitle: title,
+            usedHotWords: [],
+            reason: `${isCachedGood ? "规则复审直通" : "规则安全补词"}：末尾补充「${missing.join("、")}」${mTag ? ` [${mTag}]` : ""}`,
+            validation: v,
+            alreadyAssociated: false,
+            decisionSource: "rule",
+          });
+          continue;
+        }
+      }
+      // 候选池已按类目+题材+搜索次数+成交增速排序，只送前 5 个拿不准的给 AI 复核，大幅压缩 Token
+      if (needJudge.length < 5) {
         needJudge.push({ clue: c, missing });
       }
     }
@@ -1336,6 +1576,7 @@ export async function judgeCandidatesBatchForPage(params: {
           const title = buildFallbackTitle(cleanTitle, nj.clue.requiredWords);
           const v = validateDoudianTitle(title, nj.clue.requiredWords);
           if (!v.ok) continue;
+          const mTag = formatOpportunityMetricsSummary(nj.clue);
           directPicks.push({
             clueId: nj.clue.clueId,
             clueName: nj.clue.name,
@@ -1343,38 +1584,49 @@ export async function judgeCandidatesBatchForPage(params: {
             brandLabel: "",
             categoryPath: nj.clue.categoryPath.join(">"),
             searchHeatRange: nj.clue.searchHeatRange,
+            searchCount: nj.clue.searchCount,
+            gmvGrowthRange: nj.clue.gmvGrowthRange,
+            gmvGrowthRate: nj.clue.gmvGrowthRate,
             profitNames: nj.clue.profitNames,
             requiredWords: nj.clue.requiredWords,
             missingBeforeWords: nj.missing,
             newTitle: title,
             usedHotWords: [],
-            reason: `规则补词：末尾补充「${nj.missing.join("、")}」`,
+            reason: `规则补词：末尾补充「${nj.missing.join("、")}」${mTag ? ` [${mTag}]` : ""}`,
             validation: v,
             alreadyAssociated: false,
             decisionSource: "rule",
           });
         }
       }
+      directPicks.sort((a, b) => calcOpportunityMetricsScore(b) - calcOpportunityMetricsScore(a));
       picksByProduct[product.productId] = directPicks.slice(0, maxPicks);
       aiCallsSaved++;
       continue;
     }
 
+    directPicks.sort((a, b) => calcOpportunityMetricsScore(b) - calcOpportunityMetricsScore(a));
     pendingJudgeRows.push({ product, cleanTitle, leafCat, directPicks, needJudge });
   }
 
   if (pendingJudgeRows.length > 0) {
-    const systemPrompt = `你是全品类抖店商机审核裁判。逐个商品判断候选商机[cid,商机名,需补词]是否与商品标题(t)和类目(c)高度匹配且易过审。
+    const systemPrompt = `你是全品类抖店商机审核裁判。逐个商品判断候选商机[cid,商机名,需补词,指标]是否与商品标题(t)和类目(c)高度匹配且易过审。
 严格标准：
 1. 只通过商品本身真实具备对应风格/卖点/材质/人群/形态的商机（禁止硬凑无关风格、跨形态尺寸、未标注品牌/型号、或纯泛词）。
-2. 若某商机明显是隐性品牌/型号或过于宽泛无特色，把其cid放进bad数组以便全店复用过滤。
-3. 仅返回紧凑JSON：{"ok":{"pid":[cid1,cid2]},"bad":[cid]}`;
+2. 在同等匹配度与过审把握下，优先把「搜索次数高、成交增速高」的商机排在 ok 数组前面。
+3. 若某商机明显是隐性品牌/型号或过于宽泛无特色，把其cid放进bad数组以便全店复用过滤。
+4. 仅返回紧凑JSON：{"ok":{"pid":[cid1,cid2]},"bad":[cid]}`;
 
     const compactPayload = pendingJudgeRows.map((row) => ({
       id: row.product.productId,
       t: row.cleanTitle.slice(0, 36),
       c: row.leafCat,
-      cs: row.needJudge.map((nj) => [nj.clue.clueId, nj.clue.name, nj.missing.join("/")]),
+      cs: row.needJudge.map((nj) => [
+        nj.clue.clueId,
+        nj.clue.name,
+        nj.missing.join("/"),
+        formatOpportunityMetricsSummary(nj.clue),
+      ]),
     }));
 
     const aiRes = await callClientAiJson(systemPrompt, JSON.stringify(compactPayload), 25_000);
@@ -1397,9 +1649,12 @@ export async function judgeCandidatesBatchForPage(params: {
         for (const nj of row.needJudge) {
           if (picked.length >= maxPicks) break;
           if (!approvedIds.has(nj.clue.clueId) || isClueCachedBad(nj.clue.clueId)) continue;
+          // 记住 AI 已复核通过的商机，6 小时内同叶子类目 + 同题材商品 0 Token 直通
+          goodClueVerdictCache.set(`${row.leafCat}::${nj.clue.clueId}`, Date.now());
           const title = buildFallbackTitle(row.cleanTitle, nj.clue.requiredWords);
           const v = validateDoudianTitle(title, nj.clue.requiredWords);
           if (!v.ok) continue;
+          const mTag = formatOpportunityMetricsSummary(nj.clue);
           picked.push({
             clueId: nj.clue.clueId,
             clueName: nj.clue.name,
@@ -1407,12 +1662,15 @@ export async function judgeCandidatesBatchForPage(params: {
             brandLabel: "",
             categoryPath: nj.clue.categoryPath.join(">"),
             searchHeatRange: nj.clue.searchHeatRange,
+            searchCount: nj.clue.searchCount,
+            gmvGrowthRange: nj.clue.gmvGrowthRange,
+            gmvGrowthRate: nj.clue.gmvGrowthRate,
             profitNames: nj.clue.profitNames,
             requiredWords: nj.clue.requiredWords,
             missingBeforeWords: nj.missing,
             newTitle: title,
             usedHotWords: [],
-            reason: `AI批量复核通过：原标题前置，末尾补「${nj.missing.join("、")}」`,
+            reason: `AI批量复核通过：原标题前置，末尾补「${nj.missing.join("、")}」${mTag ? ` [${mTag}]` : ""}`,
             validation: v,
             alreadyAssociated: false,
             decisionSource: "ai",
@@ -1429,6 +1687,7 @@ export async function judgeCandidatesBatchForPage(params: {
           const title = buildFallbackTitle(row.cleanTitle, nj.clue.requiredWords);
           const v = validateDoudianTitle(title, nj.clue.requiredWords);
           if (!v.ok) continue;
+          const mTag = formatOpportunityMetricsSummary(nj.clue);
           picked.push({
             clueId: nj.clue.clueId,
             clueName: nj.clue.name,
@@ -1436,12 +1695,15 @@ export async function judgeCandidatesBatchForPage(params: {
             brandLabel: "",
             categoryPath: nj.clue.categoryPath.join(">"),
             searchHeatRange: nj.clue.searchHeatRange,
+            searchCount: nj.clue.searchCount,
+            gmvGrowthRange: nj.clue.gmvGrowthRange,
+            gmvGrowthRate: nj.clue.gmvGrowthRate,
             profitNames: nj.clue.profitNames,
             requiredWords: nj.clue.requiredWords,
             missingBeforeWords: nj.missing,
             newTitle: title,
             usedHotWords: [],
-            reason: `规则兜底：末尾补充「${nj.missing.join("、")}」`,
+            reason: `规则兜底：末尾补充「${nj.missing.join("、")}」${mTag ? ` [${mTag}]` : ""}`,
             validation: v,
             alreadyAssociated: false,
             decisionSource: "rule",

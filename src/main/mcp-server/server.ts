@@ -20,6 +20,14 @@ import { getTokenValue } from '../server';
 import { writeClientLog } from '../clientLogger';
 import { listOperationDefinitions } from '../image-tool/legacy/operation-registry.js';
 import { browserTools } from './tools/browser-tools';
+import {
+  localShellToolDefinitions,
+  executeLocalExec,
+  executeLocalJobStart,
+  executeLocalJobList,
+  executeLocalJobLog,
+  executeLocalJobStop,
+} from './tools/local-shell';
 import { registerAllCapabilities } from '../capabilities';
 import { CapabilityRegistry } from '../capabilities/registry';
 import type { CapabilityCallContext } from '../capabilities/types';
@@ -286,6 +294,78 @@ export class McpServerManager {
         category: 'system',
         capability: { key: 'service_status', label: '本地服务状态', description: '查询客户端本地服务健康状态。' },
         handler: async (args) => serviceStatusTool.execute(args) as any,
+      });
+
+      // 注册客户端本地命令执行与后台任务管理工具
+      this.registerTool(server, {
+        name: localShellToolDefinitions.localExec.name,
+        description: localShellToolDefinitions.localExec.description,
+        zodShape: localShellToolDefinitions.localExec.zodShape,
+        inputSchema: zodShapeToInputSchema(localShellToolDefinitions.localExec.zodShape),
+        category: 'local_shell',
+        capability: { key: 'local_shell', label: '本地命令执行', description: '在客户端白名单目录内执行本地命令与脚本。' },
+        readOnly: false,
+        executionMode: 'safe_write',
+        riskLevel: 'medium',
+        confirmRequired: false,
+        plannerEnabled: true,
+        handler: async (args) => executeLocalExec(args as any) as any,
+      });
+      this.registerTool(server, {
+        name: localShellToolDefinitions.localJobStart.name,
+        description: localShellToolDefinitions.localJobStart.description,
+        zodShape: localShellToolDefinitions.localJobStart.zodShape,
+        inputSchema: zodShapeToInputSchema(localShellToolDefinitions.localJobStart.zodShape),
+        category: 'local_shell',
+        capability: { key: 'local_shell', label: '本地后台任务启动', description: '在客户端后台启动长耗时命令或脚本并落盘日志。' },
+        readOnly: false,
+        executionMode: 'safe_write',
+        riskLevel: 'medium',
+        confirmRequired: false,
+        plannerEnabled: true,
+        handler: async (args) => executeLocalJobStart(args as any) as any,
+      });
+      this.registerTool(server, {
+        name: localShellToolDefinitions.localJobList.name,
+        description: localShellToolDefinitions.localJobList.description,
+        zodShape: localShellToolDefinitions.localJobList.zodShape,
+        inputSchema: zodShapeToInputSchema(localShellToolDefinitions.localJobList.zodShape),
+        category: 'local_shell',
+        capability: { key: 'local_shell', label: '本地后台任务列表', description: '查看客户端后台任务状态与运行信息。' },
+        readOnly: true,
+        executionMode: 'read_only',
+        riskLevel: 'low',
+        confirmRequired: false,
+        plannerEnabled: true,
+        handler: async (args) => executeLocalJobList(args as any) as any,
+      });
+      this.registerTool(server, {
+        name: localShellToolDefinitions.localJobLog.name,
+        description: localShellToolDefinitions.localJobLog.description,
+        zodShape: localShellToolDefinitions.localJobLog.zodShape,
+        inputSchema: zodShapeToInputSchema(localShellToolDefinitions.localJobLog.zodShape),
+        category: 'local_shell',
+        capability: { key: 'local_shell', label: '本地后台任务日志', description: '查看客户端后台任务最近日志输出。' },
+        readOnly: true,
+        executionMode: 'read_only',
+        riskLevel: 'low',
+        confirmRequired: false,
+        plannerEnabled: true,
+        handler: async (args) => executeLocalJobLog(args as any) as any,
+      });
+      this.registerTool(server, {
+        name: localShellToolDefinitions.localJobStop.name,
+        description: localShellToolDefinitions.localJobStop.description,
+        zodShape: localShellToolDefinitions.localJobStop.zodShape,
+        inputSchema: zodShapeToInputSchema(localShellToolDefinitions.localJobStop.zodShape),
+        category: 'local_shell',
+        capability: { key: 'local_shell', label: '停止本地后台任务', description: '终止客户端后台任务及其子进程树。' },
+        readOnly: false,
+        executionMode: 'safe_write',
+        riskLevel: 'medium',
+        confirmRequired: false,
+        plannerEnabled: true,
+        handler: async (args) => executeLocalJobStop(args as any) as any,
       });
 
       // 注册平台采集工具

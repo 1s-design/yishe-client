@@ -7,9 +7,15 @@ import { URL } from 'url'
 import { createDecipheriv, createHash } from 'crypto'
 import {
   buildCosObjectKey,
+  buildCosTemporaryObjectKey,
+  type CosObjectTtl,
+  extractCosObjectKey,
+  normalizeCosObjectTtl,
   sanitizeCosAccount,
   sanitizeCosUserId,
 } from './cosPath'
+
+export type { CosObjectTtl }
 
 type CosConfig = {
   SecretId: string
@@ -522,6 +528,25 @@ export async function generateCosKey(options: CosKeyOptions): Promise<string> {
   })
 }
 
+export async function generateTemporaryCosKey(options: {
+  filename: string
+  prefix?: string
+  account?: string
+  userId?: string | number
+  timestamp?: number
+  date?: Date
+}): Promise<string> {
+  const identity = await getCurrentUserIdentity()
+
+  return buildCosTemporaryObjectKey(options.filename, {
+    prefix: options.prefix,
+    account: options.account ?? identity.account,
+    userId: options.userId ?? identity.userId,
+    timestamp: options.timestamp,
+    date: options.date,
+  })
+}
+
 async function registerFileAssetBestEffort(payload: Record<string, any>): Promise<void> {
   try {
     const apiBase = await getBackendApiBase()
@@ -537,7 +562,18 @@ async function registerFileAssetBestEffort(payload: Record<string, any>): Promis
   }
 }
 
-export async function uploadFileToCos(filePath: string, key?: string): Promise<UploadResult> {
+export interface UploadFileToCosOptions {
+  /** 可选自动过期标签（1d / 7d / 30d），命中 COS 生命周期规则自动清理 */
+  ttl?: CosObjectTtl
+  /** 若未显式传 key，是否写入 1 天自动清理的临时前缀 yishe-temporary-object-storage/ */
+  temporary?: boolean
+}
+
+export async function uploadFileToCos(
+  filePath: string,
+  key?: string,
+  options?: UploadFileToCosOptions
+): Promise<UploadResult> {
 
   if (!filePath || !fs.existsSync(filePath)) {
     return { ok: false, msg: '文件不存在，无法上传' }
@@ -579,10 +615,18 @@ export async function uploadFileToCos(filePath: string, key?: string): Promise<U
   const region = sts?.Region || cosConfig!.Region
 
   const fileName = path.basename(filePath)
-  const cosKey = key || await generateCosKey({
-    category: 'uncategorized',
-    filename: fileName,
-  })
+  const cosKey =
+    key ||
+    (options?.temporary
+      ? await generateTemporaryCosKey({ filename: fileName })
+      : await generateCosKey({
+          category: 'uncategorized',
+          filename: fileName,
+        }))
+  const normalizedTtl = normalizeCosObjectTtl(options?.ttl)
+  const headers = normalizedTtl
+    ? { 'x-cos-tagging': `ttl=${normalizedTtl}` }
+    : undefined
   const fileBuffer = fs.readFileSync(filePath)
 
   return new Promise((resolve) => {
@@ -591,7 +635,8 @@ export async function uploadFileToCos(filePath: string, key?: string): Promise<U
         Bucket: bucket,
         Region: region,
         Key: cosKey,
-        Body: fileBuffer
+        Body: fileBuffer,
+        ...(headers ? { Headers: headers } : {}),
       },
       (err: any, data: any) => {
         if (err) {
@@ -618,9 +663,73 @@ export async function uploadFileToCos(filePath: string, key?: string): Promise<U
             size: fs.statSync(filePath).size,
             sourceModule: cosKey.split('/')[2] || 'uncategorized',
             category: cosKey.split('/')[2] || 'uncategorized',
-            metadata: { uploadMode: sts ? 'electron-main-sts' : 'electron-main' },
+            metadata: {
+              uploadMode: sts ? 'electron-main-sts' : 'electron-main',
+              ...(normalizedTtl ? { ttl: normalizedTtl } : {}),
+              ...(options?.temporary ? { temporary: true } : {}),
+            },
           })
           resolve({ ok: true, url, key: cosKey })
+        }
+      }
+    )
+  })
+}
+
+/** 清除 COS 对象过期标签，将带 ttl 的临时文件转为永久保留（路径和 URL 不变） */
+export async function persistCosObject(
+  keyOrUrl: string
+): Promise<{ ok: boolean; msg?: string }> {
+  const key = extractCosObjectKey(keyOrUrl)
+  if (!key) {
+    return { ok: false, msg: 'COS 对象路径不能为空' }
+  }
+
+  const sts = await fetchStsCredential()
+  let cosConfig: CosConfig | null = null
+  if (!sts) {
+    cosConfig = await getCosConfig()
+    if (!cosConfig) {
+      return { ok: false, msg: 'COS 配置缺失' }
+    }
+  }
+
+  const COS = loadCosSdk()
+  if (!COS) {
+    return { ok: false, msg: '未安装 cos-nodejs-sdk-v5' }
+  }
+
+  const cosClient = sts
+    ? new COS({
+        getAuthorization: (_options: any, callback: (auth: any) => void) => {
+          callback({
+            TmpSecretId: sts.TmpSecretId,
+            TmpSecretKey: sts.TmpSecretKey,
+            SecurityToken: sts.SecurityToken,
+            ExpiredTime: sts.ExpiredTime,
+          })
+        },
+      })
+    : new COS({
+        SecretId: cosConfig!.SecretId,
+        SecretKey: cosConfig!.SecretKey,
+      })
+
+  const bucket = sts?.Bucket || cosConfig!.Bucket
+  const region = sts?.Region || cosConfig!.Region
+
+  return new Promise((resolve) => {
+    cosClient.deleteObjectTagging(
+      {
+        Bucket: bucket,
+        Region: region,
+        Key: key,
+      },
+      (err: any) => {
+        if (err) {
+          resolve({ ok: false, msg: err?.message || '清除 COS 过期标签失败' })
+        } else {
+          resolve({ ok: true })
         }
       }
     )

@@ -9,6 +9,7 @@ import {
 } from "./opportunity-associate";
 import {
   appendDoudianLedger,
+  calcOpportunityMetricsScore,
   callClientAiJson,
   COMMON_CATEGORY_NOUNS,
   hasSpecConflict,
@@ -432,7 +433,7 @@ export async function executeDoudianClueBatchAssociate(params: {
   // 这里收敛出「真必填词」用于「不能改标题」时的跳过判定；改写标题仍用完整词表。
   const hardWordsInfo = inferHardRequiredWords(clueId, requiredWords, clueName);
 
-  const ledger = readDoudianLedger();
+  const ledger = readDoudianLedger(profileId);
   const sameClue = (e: { clueId?: number; clueName?: string }): boolean =>
     clueId > 0 ? Number(e.clueId) === clueId : String(e.clueName || "") === clueName;
   // 去重口径 = 「该商品 × 该商机」而不是「该商品」：
@@ -1035,7 +1036,7 @@ export async function executeDoudianClueBatchAssociate(params: {
         message: stepB.message || "批量提交成功",
         at: nowIso,
         decisionSource: it.decisionSource,
-      });
+      }, profileId);
     }
   }
 
@@ -1180,6 +1181,47 @@ export async function discoverSafeCluePool(params: {
                const list = Array.isArray(j?.data) ? j.data : [];
                out[kw] = list.map((x) => {
                  const d = x?.clue_detail || x || {};
+                 const ind = Object.assign({}, x?.clue_indicator || {}, x?.clue_indicator_info || {}, x?.word_clue_indicator_info || {}, x?.indicator_info || {}, d?.indicator_info || {});
+                 const pickStr = (keys) => {
+                   for (const k of keys) {
+                     const v = ind[k] ?? d[k] ?? x?.[k];
+                     if (v !== undefined && v !== null && String(v).trim() !== '') return String(v).trim();
+                   }
+                   return '';
+                 };
+                 const pickNum = (keys) => {
+                   for (const k of keys) {
+                     const v = ind[k] ?? d[k] ?? x?.[k];
+                     if (typeof v === 'number' && Number.isFinite(v) && v !== 0) return v;
+                     if (typeof v === 'string' && /^[+-]?\d+(\.\d+)?$/.test(v.trim())) return Number(v.trim());
+                   }
+                   return 0;
+                 };
+                 let searchHeatRange = pickStr(['search_pv_cnt_range', 'demand_heat_range', 'search_cnt_range', 'search_heat_range', 'search_pv_cnt', 'search_heat']);
+                 let searchCount = pickNum(['search_pv_cnt', 'search_cnt', 'search_count', 'search_pv', 'search_heat']);
+                 let gmvGrowthRate = pickNum(['pay_amount_ind_30d_rate', 'pay_amount_growth_rate', 'gmv_growth_rate', 'pay_gmv_growth_rate', 'growth_rate']);
+                 let gmvGrowthRange = gmvGrowthRate !== 0
+                   ? ((gmvGrowthRate > 0 ? '+' : '') + (Math.round(gmvGrowthRate * 1000) / 10) + '%')
+                   : pickStr(['pay_amount_growth_rate_range', 'gmv_growth_rate_range', 'pay_amount_growth_range', 'gmv_growth_range']);
+                 const payAmountRange = pickStr(['pay_amount_ind_range', 'pay_amount_range', 'gmv_range']);
+                 const lists = [ind.indicator_list, x?.indicator_list, d?.indicator_list, ind.metrics, x?.metrics].filter(Array.isArray);
+                 for (const arr of lists) {
+                   for (const item of arr) {
+                     const label = String(item?.name || item?.label || item?.indicator_name || item?.title || '');
+                     const val = String(item?.value ?? item?.val ?? item?.range ?? item?.display_value ?? item?.text ?? '').trim();
+                     if (!label || !val) continue;
+                     if (!searchHeatRange && /搜索次数|搜索量|搜索热度|需求热度/.test(label)) searchHeatRange = val;
+                     if (!gmvGrowthRange && /成交增速|交易增速|GMV增速|销量增速|销售额增速|增速/.test(label)) gmvGrowthRange = val;
+                   }
+                 }
+                 for (const [k, v] of Object.entries(ind)) {
+                   if (v === null || v === undefined || typeof v === 'object') continue;
+                   const sv = String(v).trim();
+                   if (!sv) continue;
+                   const lk = k.toLowerCase();
+                   if (!searchHeatRange && /(search|query|demand)/.test(lk) && /(cnt|count|num|pv|uv|heat|range)/.test(lk)) searchHeatRange = sv;
+                   if (!gmvGrowthRange && /(pay|gmv|deal|trade|sale|order)/.test(lk) && /(growth|rate|ratio|yoy|mom|incr)/.test(lk)) gmvGrowthRange = sv;
+                 }
                  return {
                    clueId: Number(d.clue_id || 0),
                    name: String(d.name || '').trim(),
@@ -1189,6 +1231,11 @@ export async function discoverSafeCluePool(params: {
                    thirdCid: Number(d.third_cid || 0),
                    categoryPathArr: Array.isArray(d.category_path) ? d.category_path.map(String) : [],
                    categoryPath: Array.isArray(d.category_path) ? d.category_path.map(String).join('>') : '',
+                   searchHeatRange,
+                   searchCount,
+                   gmvGrowthRange,
+                   gmvGrowthRate,
+                   payAmountRange,
                    profitNames: Array.isArray(d.profit_info_list) ? d.profit_info_list.map((p) => String(p?.profit_name || '')).filter(Boolean) : []
                  };
                }).filter((c) => c.clueId > 0 && c.name);
@@ -1247,7 +1294,7 @@ export async function discoverSafeCluePool(params: {
     return false;
   };
 
-  const blacklist = readDoudianClueBlacklist();
+  const blacklist = readDoudianClueBlacklist(profileId);
   let totalRawFetched = 0;
   const seenClue = new Set<number>();
   const filtered: Array<{
@@ -1256,6 +1303,11 @@ export async function discoverSafeCluePool(params: {
     productSearchKeyword: string;
     profitNames: string[];
     categoryPath: string;
+    searchHeatRange?: string;
+    searchCount?: number;
+    gmvGrowthRange?: string;
+    gmvGrowthRate?: number;
+    payAmountRange?: string;
   }> = [];
 
   for (const task of activeQueries) {
@@ -1289,6 +1341,11 @@ export async function discoverSafeCluePool(params: {
         productSearchKeyword: refinedSearchKw,
         profitNames: raw.profitNames || [],
         categoryPath: raw.categoryPath || "",
+        searchHeatRange: raw.searchHeatRange || "",
+        searchCount: raw.searchCount || 0,
+        gmvGrowthRange: raw.gmvGrowthRange || "",
+        gmvGrowthRate: raw.gmvGrowthRate || 0,
+        payAmountRange: raw.payAmountRange || "",
       });
     }
   }
@@ -1302,6 +1359,13 @@ export async function discoverSafeCluePool(params: {
       aiUsed: false,
     };
   }
+
+  // 优先按「搜索次数 + 成交增速」综合分降序，再按扶持权益数降序，把高流量高增长商机排到最前面
+  filtered.sort((a, b) => {
+    const diff = calcOpportunityMetricsScore(b) - calcOpportunityMetricsScore(a);
+    if (diff !== 0) return diff;
+    return (b.profitNames?.length || 0) - (a.profitNames?.length || 0);
+  });
 
   const targetList = filtered.slice(0, 120);
   const partMap = await runBrowserScript<Record<string, string[]>>(

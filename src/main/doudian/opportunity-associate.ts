@@ -2,8 +2,10 @@
  * 抖店「以品找商机 → 预览确认 → 抽屉关联提交」浏览器执行与编排层（运行在 yishe-client 主进程）
  */
 
+import * as fs from "fs";
 import {
   appendDoudianLedger,
+  calcOpportunityMetricsScore,
   calcThemeOverlapScore,
   extractKeywordsForProducts,
   getLeafCategoryName,
@@ -241,7 +243,7 @@ export async function fetchDoudianStoreProducts(params: {
     );
   }
 
-  const ledger = readDoudianLedger();
+  const ledger = readDoudianLedger(profileId);
   const ledgerByProduct = new Map<string, DoudianLedgerEntry[]>();
   for (const item of ledger) {
     if (item.status !== "submitted") continue;
@@ -250,8 +252,35 @@ export async function fetchDoudianStoreProducts(params: {
     ledgerByProduct.set(item.productId, arr);
   }
 
+  const nowMs = Date.now();
+  const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+  const parseTimestampMs = (raw: any): number => {
+    if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+      return raw < 1e12 ? raw * 1000 : raw;
+    }
+    if (typeof raw === "string" && raw.trim()) {
+      const trimmed = raw.trim();
+      if (/^\d{10,13}$/.test(trimmed)) {
+        const n = Number(trimmed);
+        return n < 1e12 ? n * 1000 : n;
+      }
+      const parsed = Date.parse(trimmed);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+    return 0;
+  };
   const products: DoudianStoreProduct[] = res.json.data.map((item: any) => {
     const productId = String(item.product_id || "");
+    const createTime = parseTimestampMs(
+      item.first_online_time ??
+        item.create_time ??
+        item.online_time ??
+        item.publish_time ??
+        item.gmt_create ??
+        item?.extra_info?.first_online_time ??
+        item?.extra_info?.create_time,
+    );
+    const isOver30Days = createTime > 0 && nowMs - createTime > THIRTY_DAYS_MS;
     return {
       productId,
       productTitle: String(item.product_title || ""),
@@ -261,6 +290,8 @@ export async function fetchDoudianStoreProducts(params: {
       categoryId: Number(item.category_id || 0),
       stockNum: Number(item.stock_num || 0),
       sellNum: Number(item.sell_num || 0),
+      createTime: createTime || undefined,
+      isOver30Days,
       suggestSeoTitleWords: Array.isArray(item?.extra_info?.suggest_seo_title_words)
         ? item.extra_info.suggest_seo_title_words.map((w: any) => String(w))
         : [],
@@ -390,6 +421,7 @@ export async function generateDoudianAssociatePlan(params: {
 
       const byKeyword = {};
       const errors = [];
+      let rawSample = null;
       for (let i = 0; i < keywords.length; i += 1) {
         const kw = keywords[i];
         if (i > 0) await sleep(2000 + Math.floor(Math.random() * 800));
@@ -423,10 +455,114 @@ export async function generateDoudianAssociatePlan(params: {
           }
           continue;
         }
+        const extractIndicators = (x, d) => {
+          const ci = x?.clue_indicator || {};
+          const ind = Object.assign(
+            {},
+            ci,
+            x?.clue_indicator_info || {},
+            x?.word_clue_indicator_info || {},
+            x?.indicator_info || {},
+            d?.indicator_info || {}
+          );
+          const pickStr = (keys) => {
+            for (const k of keys) {
+              const v = ind[k] ?? d[k] ?? x?.[k];
+              if (v !== undefined && v !== null && String(v).trim() !== '') return String(v).trim();
+            }
+            return '';
+          };
+          const pickNum = (keys) => {
+            for (const k of keys) {
+              const v = ind[k] ?? d[k] ?? x?.[k];
+              if (typeof v === 'number' && Number.isFinite(v) && v !== 0) return v;
+              if (typeof v === 'string' && /^[+-]?\d+(\.\d+)?$/.test(v.trim())) return Number(v.trim());
+            }
+            return 0;
+          };
+          // 抖店 real_time_list 真实字段在 x.clue_indicator 下：
+          // - 搜索次数：search_pv_cnt / search_pv_cnt_range（兜底 demand_heat_range / search_heat）
+          // - 成交增速：pay_amount_ind_30d_rate（30天成交额增速，小数比例如 0.85=+85%、-0.28=-28%）
+          let searchHeatRange = pickStr([
+            'search_pv_cnt_range', 'demand_heat_range', 'search_cnt_range', 'search_count_range',
+            'search_pv_range', 'search_heat_range', 'search_pv_cnt', 'search_heat'
+          ]);
+          let searchCount = pickNum(['search_pv_cnt', 'search_cnt', 'search_count', 'search_pv', 'search_heat']);
+          let gmvGrowthRate = pickNum([
+            'pay_amount_ind_30d_rate', 'pay_amount_growth_rate', 'gmv_growth_rate',
+            'pay_gmv_growth_rate', 'pay_growth_rate', 'deal_growth_rate', 'growth_rate'
+          ]);
+          let gmvGrowthRange = gmvGrowthRate !== 0
+            ? ((gmvGrowthRate > 0 ? '+' : '') + (Math.round(gmvGrowthRate * 1000) / 10) + '%')
+            : pickStr([
+                'pay_amount_growth_rate_range', 'gmv_growth_rate_range', 'pay_gmv_growth_rate_range',
+                'pay_amount_growth_range', 'gmv_growth_range'
+              ]);
+          const payAmountRange = pickStr(['pay_amount_ind_range', 'pay_amount_range', 'gmv_range']);
+          const lists = [ind.indicator_list, x?.indicator_list, d?.indicator_list, ind.metrics, x?.metrics].filter(Array.isArray);
+          for (const arr of lists) {
+            for (const item of arr) {
+              const label = String(item?.name || item?.label || item?.indicator_name || item?.title || '');
+              const val = String(item?.value ?? item?.val ?? item?.range ?? item?.display_value ?? item?.text ?? '').trim();
+              if (!label || !val) continue;
+              if (!searchHeatRange && /搜索次数|搜索量|搜索热度|需求热度/.test(label)) searchHeatRange = val;
+              if (!gmvGrowthRange && /成交增速|交易增速|GMV增速|销量增速|销售额增速|增速/.test(label)) gmvGrowthRange = val;
+            }
+          }
+          // 递归扫描整条商机对象（最多 4 层），兼容嵌套对象/数组形式的指标
+          const walk = (node, depth, keyPath) => {
+            if (!node || depth > 4) return;
+            if (Array.isArray(node)) {
+              for (let idx = 0; idx < node.length && idx < 40; idx += 1) {
+                walk(node[idx], depth + 1, keyPath);
+              }
+              return;
+            }
+            if (typeof node === 'object') {
+              const label = String(node.name || node.label || node.indicator_name || node.title || node.desc || node.text || '');
+              const rawVal = node.value ?? node.val ?? node.range ?? node.display_value ?? node.display_val ?? node.num ?? node.score;
+              if (label && rawVal !== undefined && rawVal !== null && typeof rawVal !== 'object') {
+                const sv = String(rawVal).trim();
+                if (sv) {
+                  if (!searchHeatRange && /搜索次数|搜索量|搜索热度|需求热度|人气/.test(label)) searchHeatRange = sv;
+                  if (!gmvGrowthRange && /成交增速|交易增速|GMV增速|销量增速|销售额增速|增速|增长/.test(label)) gmvGrowthRange = sv;
+                }
+              }
+              for (const [k, v] of Object.entries(node)) {
+                if (v === null || v === undefined) continue;
+                const nextPath = keyPath ? (keyPath + '.' + k) : k;
+                if (typeof v === 'object') {
+                  walk(v, depth + 1, nextPath);
+                } else {
+                  const sv = String(v).trim();
+                  if (!sv) continue;
+                  const lk = nextPath.toLowerCase();
+                  if (!searchHeatRange && /(search|query|demand)/.test(lk) && /(cnt|count|num|pv|uv|heat|range|val)/.test(lk)) {
+                    searchHeatRange = sv;
+                  }
+                  if (!searchCount && /(search|query|demand)/.test(lk) && /(cnt|count|num|pv|uv)/.test(lk) && typeof v === 'number' && v > 0) {
+                    searchCount = v;
+                  }
+                  if (!gmvGrowthRange && /(pay|gmv|deal|trade|sale|order|trans)/.test(lk) && /(growth|rate|ratio|yoy|mom|incr|speed|range)/.test(lk)) {
+                    gmvGrowthRange = sv;
+                  }
+                  if (!gmvGrowthRate && /(pay|gmv|deal|trade|sale|order|trans)/.test(lk) && /(growth|rate|ratio|yoy|mom|incr)/.test(lk) && typeof v === 'number' && v !== 0) {
+                    gmvGrowthRate = v;
+                  }
+                }
+              }
+            }
+          };
+          walk(x, 0, '');
+          return { searchHeatRange, searchCount, gmvGrowthRange, gmvGrowthRate, payAmountRange };
+        };
         const list = j.data;
+        if (!rawSample && list.length > 0) {
+          rawSample = list[0];
+        }
         byKeyword[kw] = list.map((x) => {
           const d = x?.clue_detail || x || {};
-          const ind = x?.indicator_info || x?.word_clue_indicator_info || {};
+          const metrics = extractIndicators(x, d);
           return {
             clueId: Number(d.clue_id || 0),
             name: String(d.name || ''),
@@ -437,20 +573,24 @@ export async function generateDoudianAssociatePlan(params: {
             secondCid: Number(d.second_cid || 0),
             thirdCid: Number(d.third_cid || 0),
             categoryPath: Array.isArray(d.category_path) ? d.category_path.map(String) : [],
-            searchHeatRange: String(ind.demand_heat_range || ind.search_heat_range || ''),
-            payAmountRange: String(ind.pay_amount_range || ind.pay_amount_ind_range || ''),
+            searchHeatRange: metrics.searchHeatRange,
+            searchCount: metrics.searchCount,
+            gmvGrowthRange: metrics.gmvGrowthRange,
+            gmvGrowthRate: metrics.gmvGrowthRate,
+            payAmountRange: metrics.payAmountRange,
             profitNames: Array.isArray(d.profit_info_list) ? d.profit_info_list.map((p) => String(p?.profit_name || '')).filter(Boolean) : [],
             labelNames: Array.isArray(d.clue_label_list) ? d.clue_label_list.map((l) => String(l?.label_name || '')).filter(Boolean) : []
           };
         }).filter((c) => c.clueId > 0 && c.name);
       }
-      return { byKeyword, errors, pageUrl: location.href };
+      return { byKeyword, errors, rawSample, pageUrl: location.href };
     }, { keywords, pageSize });
   `;
 
   const searchOut = await runBrowserScript<{
     byKeyword: Record<string, any[] | null>;
     errors: Array<{ kw: string; status: number; code: any; msg: string }>;
+    rawSample?: any;
     pageUrl?: string;
   }>(
     profileId,
@@ -458,6 +598,13 @@ export async function generateDoudianAssociatePlan(params: {
     searchScript,
     60_000,
   );
+  if (searchOut?.rawSample) {
+    try {
+      fs.writeFileSync("/tmp/doudian-clue-sample.json", JSON.stringify(searchOut.rawSample, null, 2), "utf-8");
+    } catch {
+      // ignore debug dump error
+    }
+  }
   const fetchedByKw = searchOut?.byKeyword || {};
   const searchErrors = Array.isArray(searchOut?.errors) ? searchOut.errors : [];
   const hasAnyValid = Object.values(fetchedByKw).some((v) => Array.isArray(v));
@@ -488,7 +635,7 @@ export async function generateDoudianAssociatePlan(params: {
   }
 
   // Step 3: 聚合候选商机 + 剔除驳回黑名单 + 类目亲和度排序
-  const blacklist = readDoudianClueBlacklist();
+  const blacklist = readDoudianClueBlacklist(profileId);
   const candidatesPerProduct = new Map<string, DoudianCandidateClue[]>();
   const clueIdsToParticiple = new Set<number>();
 
@@ -541,6 +688,7 @@ export async function generateDoudianAssociatePlan(params: {
         else if (prodLeafName && c.categoryPath.includes(prodLeafName)) s += 80;
         else if (prodFirstName && c.categoryPath[0] === prodFirstName) s += 30;
         s += calcThemeOverlapScore(product.productTitle, c.name);
+        s += calcOpportunityMetricsScore(c);
         if (!c.isBrandClue) s += 10;
         if (c.profitNames.length > 0) s += 5;
         return s;
@@ -618,7 +766,7 @@ export async function generateDoudianAssociatePlan(params: {
     }
   }
 
-  const ledger = readDoudianLedger();
+  const ledger = readDoudianLedger(profileId);
   const ledgerSet = new Set(
     ledger
       .filter((e) => e.status === "submitted")
@@ -777,6 +925,10 @@ export async function executeDoudianAssociateItems(params: {
 
         const rowCheckboxes = drawer.locator('tbody input[type="checkbox"]');
         if (await rowCheckboxes.count() === 0) {
+          const drawerText = await drawer.innerText().catch(() => '');
+          if (/近30天|首次上架新品|老品重复上架不支持/.test(drawerText)) {
+            return { success: false, message: '仅支持关联近30天内首次上架新品（老品不支持）：' + target.productId };
+          }
           return { success: false, message: '关联抽屉中未搜到该商品 ID（可能类目不符或非售卖中）：' + target.productId };
         }
         await rowCheckboxes.first().click({ force: true });
@@ -949,7 +1101,7 @@ export async function executeDoudianAssociateItems(params: {
           message: resultItem.message,
           at: new Date().toISOString(),
           decisionSource: item.decisionSource,
-        });
+        }, profileId);
       }
     } catch (err: any) {
       const msg = String(err?.message || err || "执行异常");
@@ -974,7 +1126,7 @@ export async function executeDoudianAssociateItems(params: {
           status: "failed",
           message: msg,
           at: new Date().toISOString(),
-        });
+        }, profileId);
       }
     }
   }

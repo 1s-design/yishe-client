@@ -14,13 +14,13 @@ import path from 'path';
 import { z } from 'zod';
 import { CapabilityRegistry } from './registry';
 import type { CapabilityDefinition } from './types';
-import { generateCosKey, uploadFileToCos } from '../cos';
+import { generateCosKey, generateTemporaryCosKey, uploadFileToCos } from '../cos';
 
 const cosUploadDef: CapabilityDefinition = {
   name: 'upload',
   namespace: 'cos',
   description:
-    '只把本地文件直传到当前账号配置的 COS，返回 HTTPS URL；不写素材库、不写贴纸表。图片可随后传给服务端 design-inspiration-create/update 的 imageUrls。',
+    '只把本地文件直传到当前账号配置的 COS，返回 HTTPS URL；不写素材库、不写贴纸表。支持可选 ttl（1d/7d/30d）或 temporary（1天临时中转目录）。图片可随后传给服务端 design-inspiration-create/update 的 imageUrls。',
   riskLevel: 'write',
   argsSchema: z.object({
     filePaths: z
@@ -32,8 +32,22 @@ const cosUploadDef: CapabilityDefinition = {
       .optional()
       .default('design-inspiration')
       .describe('COS 路径分类，默认 design-inspiration'),
+    ttl: z
+      .enum(['1d', '7d', '30d'])
+      .optional()
+      .describe('可选自动过期标签（1d / 7d / 30d），命中 COS 生命周期规则自动清理；不传则永久保留'),
+    temporary: z
+      .boolean()
+      .optional()
+      .default(false)
+      .describe('是否上传到 1 天自动清理的临时中转前缀 yishe-temporary-object-storage/'),
   }),
-  async handler(args: { filePaths: string[]; category?: string }) {
+  async handler(args: {
+    filePaths: string[];
+    category?: string;
+    ttl?: '1d' | '7d' | '30d';
+    temporary?: boolean;
+  }) {
     const category = args.category || 'design-inspiration';
     const results: Array<{
       filePath: string;
@@ -53,8 +67,12 @@ const cosUploadDef: CapabilityDefinition = {
       }
 
       try {
-        const key = await generateCosKey({ category, filename: fileName });
-        const uploaded = await uploadFileToCos(filePath, key);
+        const key = args.temporary
+          ? await generateTemporaryCosKey({ filename: fileName })
+          : await generateCosKey({ category, filename: fileName });
+        const uploaded = await uploadFileToCos(filePath, key, {
+          ttl: args.ttl,
+        });
         if (!uploaded.ok) {
           results.push({
             filePath,

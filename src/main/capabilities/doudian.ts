@@ -128,13 +128,14 @@ export function registerDoudianCapabilities(): void {
     name: "ledger",
     description: "查询客户端本地抖店商机关联防重台账记录与驳回黑名单",
     argsSchema: z.object({
+      profileId: z.string().optional(),
       limit: z.number().int().min(1).max(200).optional(),
     }),
     riskLevel: "read",
     handler: async (args) => {
       const limit = Number(args.limit) || 50;
-      const items = readDoudianLedger().slice(0, limit);
-      const blacklist = readDoudianClueBlacklist();
+      const items = readDoudianLedger(args.profileId).slice(0, limit);
+      const blacklist = readDoudianClueBlacklist(args.profileId);
       return {
         success: true,
         data: { items, total: items.length, blacklistCount: blacklist.length, blacklist: blacklist.slice(0, 30) },
@@ -184,6 +185,7 @@ export function registerDoudianCapabilities(): void {
     name: "blacklist",
     description: "查看/移除抖店商机驳回黑名单（误拉黑的好商机可释放，避免池子越跑越小）",
     argsSchema: z.object({
+      profileId: z.string().optional(),
       action: z.enum(["list", "remove"]).optional(),
       names: z.array(z.string().min(1)).max(50).optional(),
     }),
@@ -191,14 +193,15 @@ export function registerDoudianCapabilities(): void {
     handler: async (args) => {
       const action = args.action || "list";
       if (action === "remove") {
-        const removed = removeDoudianClueBlacklist(args.names || []);
+        const removed = removeDoudianClueBlacklist(args.names || [], args.profileId);
+        const remaining = readDoudianClueBlacklist(args.profileId);
         return {
           success: true,
-          data: { removed, total: readDoudianClueBlacklist().length },
+          data: { removed, total: remaining.length, items: remaining },
         };
       }
-      const blacklist = readDoudianClueBlacklist();
-      return { success: true, data: { total: blacklist.length, items: blacklist } };
+      const blacklist = readDoudianClueBlacklist(args.profileId);
+      return { success: true, data: { removed: 0, total: blacklist.length, items: blacklist } };
     },
   });
 
@@ -257,11 +260,13 @@ export function registerDoudianCapabilities(): void {
   CapabilityRegistry.register({
     namespace: "doudian",
     name: "runnerStop",
-    description: "安全停止抖店商机自动关联引擎（等待当前商品处理完并保留断点游标）",
-    argsSchema: z.object({}),
+    description: "安全停止抖店商机自动关联引擎（可指定 profileId 仅停单个环境，不传则停全部）",
+    argsSchema: z.object({
+      profileId: z.string().optional(),
+    }),
     riskLevel: "write",
-    handler: async () => {
-      const data = stopDoudianAutoRunner();
+    handler: async (args) => {
+      const data = stopDoudianAutoRunner(args?.profileId);
       return { success: true, data };
     },
   });
@@ -269,14 +274,15 @@ export function registerDoudianCapabilities(): void {
   CapabilityRegistry.register({
     namespace: "doudian",
     name: "runnerStatus",
-    description: "查看抖店商机自动关联引擎实时状态、断点页码、AI节省率、提交统计、审核通过率与最近日志",
+    description: "查看抖店商机自动关联引擎实时状态、断点页码、AI节省率、提交统计、审核通过率与最近日志（支持按 profileId 分别查询）",
     argsSchema: z.object({
+      profileId: z.string().optional(),
       logLimit: z.number().int().min(0).max(80).optional(),
     }),
     riskLevel: "read",
     handler: async (args) => {
-      const { logLimit } = args || {};
-      const data = getDoudianAutoRunnerStatus(logLimit);
+      const { logLimit, profileId } = args || {};
+      const data = getDoudianAutoRunnerStatus(logLimit, profileId);
       return { success: true, data };
     },
   });

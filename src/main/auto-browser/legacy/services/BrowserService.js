@@ -378,17 +378,27 @@ async function setBrowserWindowMaximized(context, headless = false, options = {}
     let cdp = null;
     try {
         cdp = await context.newCDPSession(page);
-        const { windowId } = await cdp.send('Browser.getWindowForTarget');
-        await cdp.send('Browser.setWindowBounds', {
-            windowId,
-            bounds: { windowState: 'normal', width, height },
-        });
-        logger.info(`已通过 CDP 设置浏览器窗口大小: ${width}x${height}`);
+        const windowInfo = await cdp.send('Browser.getWindowForTarget');
+        const windowId = windowInfo?.windowId;
+        const currentState = String(windowInfo?.bounds?.windowState || '').trim().toLowerCase();
+        if (windowId && (currentState === 'minimized' || currentState === 'hidden')) {
+            await cdp.send('Browser.setWindowBounds', {
+                windowId,
+                bounds: { windowState: 'normal' },
+            });
+        }
+        if (windowId && options.applyInitialBounds === true) {
+            await cdp.send('Browser.setWindowBounds', {
+                windowId,
+                bounds: { windowState: 'normal', width, height },
+            });
+            logger.info(`已通过 CDP 设置浏览器窗口大小: ${width}x${height}`);
+        }
     } catch (e) {
-        logger.warn('设置窗口最大化失败（可忽略）:', e?.message || e);
+        logger.warn('设置窗口大小失败（可忽略）:', e?.message || e);
     } finally {
         await cdp?.detach?.().catch(() => {});
-        if (createdPage && page) await page.close().catch(() => { });
+        if (createdPage && page && context.pages().length > 1) await page.close().catch(() => { });
     }
 }
 
@@ -988,9 +998,6 @@ export async function getOrCreateBrowser(options = {}) {
             currentUserDataDir = cdpSelection.userDataDir;
             currentManagedProfileId = cdpSelection.profileId || null;
             currentExecutablePath = String(options.chromeExecutablePath || '').trim() || null;
-            if (currentManagedProfileId) {
-                switchBrowserProfile(currentManagedProfileId);
-            }
 
             if (existingCdp.ok) {
                 logger.info(`检测到可复用的现有 CDP 浏览器，优先接管 (${modeStr}): ${endpoint}`);
@@ -1664,22 +1671,30 @@ export async function focusBrowser(options = {}) {
 }
 
 /**
- * 强制关闭指定调试端口的浏览器实例（默认 9222）
+ * 强制关闭指定调试端口/环境的浏览器实例（仅关闭目标环境，不影响其他共存环境）
  */
-export async function forceCloseBrowserByPort({ port = 9222 } = {}) {
+export async function forceCloseBrowserByPort({ port = 9222, profileId = '' } = {}) {
     const safePort = Number(port) || 9222;
-    await closeBrowser();
+    const normalizedProfileId = String(profileId || '').trim();
+    const matchedProfileId = normalizedProfileId || (
+        (listBrowserProfiles()?.items || []).find((item) => Number(item?.debugPort) === safePort)?.id || ''
+    );
+    if (matchedProfileId) {
+        await closeManagedProfileBrowser(matchedProfileId);
+    } else if (parseCdpEndpoint(currentCdpEndpoint || '').port === safePort) {
+        await closeBrowser({ mode: 'cdp' });
+    }
 
     try {
         const pids = await getListeningPids(safePort);
         if (!pids.length) {
-            return { ok: true, port: safePort, message: '未发现占用端口的进程', pids: [], killed: [] };
+            return { ok: true, port: safePort, profileId: matchedProfileId || null, message: '未发现占用端口的进程', pids: [], killed: [] };
         }
         const { killed, errors } = await killPids(pids);
         const ok = killed.length > 0 && errors.length === 0;
-        return { ok, port: safePort, pids, killed, errors };
+        return { ok, port: safePort, profileId: matchedProfileId || null, pids, killed, errors };
     } catch (e) {
-        return { ok: false, port: safePort, error: e.message || String(e) };
+        return { ok: false, port: safePort, profileId: matchedProfileId || null, error: e.message || String(e) };
     }
 }
 

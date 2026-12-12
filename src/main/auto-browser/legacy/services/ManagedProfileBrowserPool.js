@@ -122,6 +122,14 @@ async function setBrowserWindowMaximized(context, headless = false, options = {}
   const { width, height } = resolveWindowSize(options);
 
   let page = context.pages()[0];
+  if (!page) {
+    // Chrome 刚启动时初始标签页可能尚未挂载到 context.pages()，短暂等待避免重复建页或误关唯一窗口
+    for (let i = 0; i < 6; i += 1) {
+      await sleep(250);
+      page = context.pages()[0];
+      if (page) break;
+    }
+  }
   const createdPage = !page;
   if (!page) {
     page = await context.newPage();
@@ -130,23 +138,36 @@ async function setBrowserWindowMaximized(context, headless = false, options = {}
   let cdp = null;
   try {
     cdp = await context.newCDPSession(page);
-    const { windowId } = await cdp.send("Browser.getWindowForTarget");
-    await cdp.send("Browser.setWindowBounds", {
-      windowId,
-      bounds: {
-        windowState: "normal",
-        width,
-        height,
-      },
-    });
+    const windowInfo = await cdp.send("Browser.getWindowForTarget");
+    const windowId = windowInfo?.windowId;
+    const currentState = String(windowInfo?.bounds?.windowState || "").trim().toLowerCase();
+    if (windowId) {
+      if (currentState === "minimized" || currentState === "hidden") {
+        await cdp.send("Browser.setWindowBounds", {
+          windowId,
+          bounds: { windowState: "normal" },
+        });
+      }
+      if (options.applyInitialBounds === true) {
+        await cdp.send("Browser.setWindowBounds", {
+          windowId,
+          bounds: {
+            windowState: "normal",
+            width,
+            height,
+          },
+        });
+      }
+    }
   } catch (error) {
     const message = error?.message || String(error || "");
     if (!/Browser window not found/i.test(message)) {
-      logger.warn("设置窗口最大化失败（可忽略）:", message);
+      logger.warn("设置窗口大小失败（可忽略）:", message);
     }
   } finally {
     await cdp?.detach?.().catch(() => {});
-    if (createdPage && page) {
+    // 仅当上下文中存在其他标签页时才关闭临时页；绝不关闭窗口的最后一个标签页，避免直接把刚打开的 Chrome 窗口关掉
+    if (createdPage && page && context.pages().length > 1) {
       await page.close().catch(() => {});
     }
   }
@@ -855,54 +876,49 @@ async function isSessionAvailable(session) {
       throw new Error("浏览器连接已断开");
     }
 
-    // 页面探活失败时增加重试，避免 Chrome 启动中或临时抖动导致误判
-    const MAX_PROBE_RETRIES = 2;
-    const PROBE_RETRY_DELAY_MS = 2000;
-    let pages = [];
-    let hasReachableRuntime = false;
-    let hasOnlyOptionalPages = false;
-
-    for (let attempt = 0; attempt < MAX_PROBE_RETRIES; attempt += 1) {
-      pages = await getSessionPages(session);
-      hasReachableRuntime = pages.some((page) => page.runtimeReachable);
-      hasOnlyOptionalPages = pages.length > 0 && pages.every((page) => page.isPlaceholderPage);
-
-      // 探活成功或无页面（用户关闭了所有标签页），无需重试
-      if (hasReachableRuntime || hasOnlyOptionalPages || pages.length === 0) {
-        break;
+    // 通过浏览器级 CDP 通道探活，而不是依赖单页 JS 注入探活。
+    // 避免用户打开加载中/高 CSP/PDF/特殊协议页面时，定时巡检误判失活并断开正常运行的 Chrome 窗口。
+    let cdpSession = null;
+    try {
+      if (typeof session.browserInstance.newBrowserCDPSession === "function") {
+        cdpSession = await withTimeout(
+          session.browserInstance.newBrowserCDPSession(),
+          3000,
+          "browser.newBrowserCDPSession",
+        );
+        await withTimeout(cdpSession.send("Browser.getVersion"), 3000, "Browser.getVersion");
       }
-
-      // 最后一次重试前等待
-      if (attempt < MAX_PROBE_RETRIES - 1) {
-        logger.info(`环境 ${session.profileId || "default"} 页面探活未就绪，${PROBE_RETRY_DELAY_MS / 1000} 秒后重试 (${attempt + 1}/${MAX_PROBE_RETRIES})`);
-        await sleep(PROBE_RETRY_DELAY_MS);
-      }
+    } finally {
+      await cdpSession?.detach?.().catch(() => {});
     }
 
-    if (pages.length > 0 && !hasReachableRuntime && !hasOnlyOptionalPages) {
-      throw new Error("页面运行时探活失败");
-    }
+    const livePages = session.contextInstance.pages().filter((page) => {
+      try {
+        return page && !(typeof page.isClosed === "function" && page.isClosed());
+      } catch {
+        return false;
+      }
+    });
 
     session.browserStatus.isInitialized = true;
     session.browserStatus.isConnected = true;
-    session.browserStatus.pageCount = pages.length;
+    session.browserStatus.pageCount = livePages.length;
     session.browserStatus.lastActivity = Date.now();
     session.updatedAt = new Date().toISOString();
     return true;
   } catch (error) {
-    // 仅标记为不可用，不杀死 Chrome 进程。
+    // 仅标记为不可用并断开本地引用，绝不调用 browser.close()（CDP 下 close 可能直接关闭 Chrome 窗口）。
     // 进程清理统一由 closeSession 处理，避免健康检查/探活抖动误杀正常运行的浏览器。
     session.browserStatus.isConnected = false;
     session.browserStatus.pageCount = 0;
     session.lastConnectError = error?.message || String(error);
     session.updatedAt = new Date().toISOString();
 
-    // 尝试断开无效的 Playwright 连接引用（不杀进程）
     const staleBrowser = session.browserInstance;
     try {
-      await staleBrowser?.close?.();
+      staleBrowser?.disconnect?.();
     } catch {
-      try { staleBrowser?.disconnect?.(); } catch {}
+      // ignore
     }
     session.browserInstance = null;
     session.contextInstance = null;
@@ -1173,8 +1189,7 @@ export async function getOrCreateManagedProfileBrowser(options = {}) {
     let launchedNewBrowser = false;
 
     try {
-      switchBrowserProfile(profile.id);
-
+      // 多环境共存：打开指定环境不再强行切换全局默认环境 activeProfileId
       const existingEndpoint = await checkCdpEndpointAvailable(cdpEndpoint);
       if (!existingEndpoint.ok) {
         if (!allowLaunch) {
@@ -1243,14 +1258,14 @@ export async function getOrCreateManagedProfileBrowser(options = {}) {
         try {
           session.browserInstance = await withTimeout(
             chromium.connectOverCDP(cdpEndpoint),
-            10000,
+            15000,
             "connectOverCDP",
           );
           if (!isCurrentConnect()) {
             try {
-              await session.browserInstance?.close?.();
-            } catch {
               session.browserInstance?.disconnect?.();
+            } catch {
+              // ignore
             }
             throw new Error(`环境 ${profile.id} 连接已被新的重连流程替换`);
           }
@@ -1289,12 +1304,13 @@ export async function getOrCreateManagedProfileBrowser(options = {}) {
             }
             continue;
           }
-          // CDP 连接超时 + HTTP 端点仍可达：判定为上次客户端退出残留的僵尸 Chrome，
-          // 自动清理残留进程并重启环境浏览器后重连。
+          // CDP 连接超时 + HTTP 端点仍可达：仅在非本次刚启动（或已重试多次）时才判定为残留僵尸 Chrome，
+          // 避免刚拉起的普通窗口因加载扩展/恢复标签页稍慢而被立刻误杀。
           const isCdpConnectTimeout = /connectOverCDP timeout/i.test(
             String(error?.message || ""),
           );
-          if (isCdpConnectTimeout && allowLaunch && staleChromeRelaunchCount < MAX_STALE_CHROME_RELAUNCH) {
+          const canTreatAsStaleZombie = !launchedNewBrowser || connectAttempt >= 3;
+          if (isCdpConnectTimeout && canTreatAsStaleZombie && allowLaunch && staleChromeRelaunchCount < MAX_STALE_CHROME_RELAUNCH) {
             const endpointProbe = await checkCdpEndpointAvailable(cdpEndpoint);
             if (endpointProbe.ok) {
               staleChromeRelaunchCount += 1;
@@ -1365,11 +1381,14 @@ export async function getOrCreateManagedProfileBrowser(options = {}) {
       });
       if (!skipWindowMaximize) {
         await withTimeout(
-          setBrowserWindowMaximized(session.contextInstance, headless, options),
+          setBrowserWindowMaximized(session.contextInstance, headless, {
+            ...options,
+            applyInitialBounds: launchedNewBrowser,
+          }),
           POST_CONNECT_STEP_TIMEOUT_MS,
           "setBrowserWindowMaximized",
         ).catch((error) => {
-          logger.warn(`环境 ${profile.id} 设置窗口最大化超时/失败（已忽略）:`, error?.message || error);
+          logger.warn(`环境 ${profile.id} 设置窗口大小超时/失败（已忽略）:`, error?.message || error);
         });
       }
       await withTimeout(

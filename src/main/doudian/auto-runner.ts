@@ -192,16 +192,34 @@ const DEFAULT_CONFIG: DoudianAutoRunnerConfig = {
   idleWaitMs: 60_000,
 };
 
-function getStateFilePath(): string {
+function normalizeProfileKey(profileId?: string): string {
+  const raw = String(profileId || "").trim();
+  return raw || "default";
+}
+
+function sanitizeProfileFileKey(profileKey: string): string {
+  return profileKey.replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+function getLegacyStateFilePath(): string {
   const dir = app?.getPath ? app.getPath("userData") : "/tmp";
   return path.join(dir, "doudian-associate-runner-state.json");
 }
 
-function createInitialState(): DoudianAutoRunnerState {
+function getStateFilePath(profileKey: string): string {
+  if (!profileKey || profileKey === "default") {
+    return getLegacyStateFilePath();
+  }
+  const dir = app?.getPath ? app.getPath("userData") : "/tmp";
+  return path.join(dir, `doudian-associate-runner-state.${sanitizeProfileFileKey(profileKey)}.json`);
+}
+
+function createInitialState(profileKey: string): DoudianAutoRunnerState {
+  const effectiveProfileId = profileKey === "default" ? undefined : profileKey;
   return {
     running: false,
     stopRequested: false,
-    config: { ...DEFAULT_CONFIG },
+    config: { ...DEFAULT_CONFIG, ...(effectiveProfileId ? { profileId: effectiveProfileId } : {}) },
     cursor: {
       currentPage: 1,
       totalProducts: 0,
@@ -224,21 +242,37 @@ function createInitialState(): DoudianAutoRunnerState {
       consecutiveFailures: 0,
     },
     desiredRunning: false,
-    blacklistCount: readDoudianClueBlacklist().length,
+    blacklistCount: readDoudianClueBlacklist(effectiveProfileId).length,
     recentLogs: [],
   };
 }
 
-let state: DoudianAutoRunnerState = loadPersistedState();
-let loopPromise: Promise<void> | null = null;
-
-function loadPersistedState(): DoudianAutoRunnerState {
+function loadPersistedState(profileKey: string): DoudianAutoRunnerState {
+  const effectiveProfileId = profileKey === "default" ? undefined : profileKey;
   try {
-    const file = getStateFilePath();
-    if (!fs.existsSync(file)) return createInitialState();
+    let file = getStateFilePath(profileKey);
+    // 兼容旧版单实例状态文件：若按 profileId 的独立文件还不存在，且旧文件记录的正是这个 profileId，则无缝继承断点与统计
+    if (!fs.existsSync(file) && effectiveProfileId) {
+      const legacyFile = getLegacyStateFilePath();
+      if (fs.existsSync(legacyFile)) {
+        try {
+          const legacyParsed = JSON.parse(fs.readFileSync(legacyFile, "utf-8"));
+          if (String(legacyParsed?.config?.profileId || "").trim() === effectiveProfileId) {
+            file = legacyFile;
+          }
+        } catch {
+          // 忽略损坏的旧文件
+        }
+      }
+    }
+    if (!fs.existsSync(file)) return createInitialState(profileKey);
     const parsed = JSON.parse(fs.readFileSync(file, "utf-8"));
-    const init = createInitialState();
-    const config = { ...DEFAULT_CONFIG, ...(parsed?.config || {}) } as DoudianAutoRunnerConfig;
+    const init = createInitialState(profileKey);
+    const config = {
+      ...DEFAULT_CONFIG,
+      ...(parsed?.config || {}),
+      ...(effectiveProfileId ? { profileId: effectiveProfileId } : {}),
+    } as DoudianAutoRunnerConfig;
     // 旧版本配置一次性升级到「只求量」口径：老 state 里没有 relaxed 字段，
     // 说明是严格模式时代存下的参数（每词 6~8 个商机、单词 10~40 件、单轮 50 件），续跑会自动拉满。
     const needsUpgrade = !!parsed?.config && parsed.config.relaxed === undefined;
@@ -265,33 +299,11 @@ function loadPersistedState(): DoudianAutoRunnerState {
         ...(needsUpgrade ? { clueIndex: 0, drawerPage: 1, submittedForCurrentClue: 0 } : {}),
       },
       stats: { ...init.stats, ...(parsed?.stats || {}), consecutiveFailures: 0 },
-      blacklistCount: readDoudianClueBlacklist().length,
+      blacklistCount: readDoudianClueBlacklist(effectiveProfileId).length,
       recentLogs: Array.isArray(parsed?.recentLogs) ? parsed.recentLogs.slice(0, 80) : [],
     };
   } catch {
-    return createInitialState();
-  }
-}
-
-function saveState(): void {
-  try {
-    state.blacklistCount = readDoudianClueBlacklist().length;
-    const file = getStateFilePath();
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(state, null, 2), "utf-8");
-  } catch (err) {
-    console.warn("[doudian-runner] 保存状态失败:", err);
-  }
-}
-
-function pushLog(level: "info" | "warn" | "error", message: string): void {
-  state.recentLogs.unshift({
-    at: new Date().toISOString(),
-    level,
-    message,
-  });
-  if (state.recentLogs.length > 80) {
-    state.recentLogs.length = 80;
+    return createInitialState(profileKey);
   }
 }
 
@@ -320,16 +332,48 @@ function parseDoudianStatusText(text: string): DoudianRowStatus {
   return "unknown";
 }
 
-export async function syncDoudianAuditObservation(
-  profileId?: string,
-  limit = 30,
-): Promise<DoudianAuditSummary> {
-  const res = await fetchDoudianAuditRecords({
-    profileId: profileId || state.config.profileId,
-    limit: Math.max(50, limit),
-    maxPages: 25,
-    apiPageSize: 50,
-  });
+/**
+ * 为每个浏览器环境（profileId）创建完全独立的自动关联运行实例：
+ * 独立状态文件、独立断点游标、独立循环与日志、独立防重台账与黑名单，支持单机多店同时并行。
+ */
+function createRunnerInstance(profileKey: string) {
+  const effectiveProfileId = profileKey === "default" ? undefined : profileKey;
+  const state: DoudianAutoRunnerState = loadPersistedState(profileKey);
+  let loopPromise: Promise<void> | null = null;
+
+  function saveState(): void {
+    try {
+      state.blacklistCount = readDoudianClueBlacklist(effectiveProfileId).length;
+      const file = getStateFilePath(profileKey);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(state, null, 2), "utf-8");
+    } catch (err) {
+      console.warn(`[doudian-runner:${profileKey}] 保存状态失败:`, err);
+    }
+  }
+
+  function pushLog(level: "info" | "warn" | "error", message: string): void {
+    state.recentLogs.unshift({
+      at: new Date().toISOString(),
+      level,
+      message,
+    });
+    if (state.recentLogs.length > 80) {
+      state.recentLogs.length = 80;
+    }
+  }
+
+  async function syncAuditObservation(
+    profileId?: string,
+    limit = 30,
+  ): Promise<DoudianAuditSummary> {
+    const activeProfileId = profileId || effectiveProfileId || state.config.profileId;
+    const res = await fetchDoudianAuditRecords({
+      profileId: activeProfileId,
+      limit: Math.max(50, limit),
+      maxPages: 25,
+      apiPageSize: 50,
+    });
 
   // 1) 固定已实证的抖店 audit_status 码值（0=审核中、2=驳回、3=通过、6=驳回），禁止被跨商机 DOM 覆写；
   //    仅对未知码值按「商品+商机」联合键做 DOM 校准，避免同商品挂多商机时互相污染。
@@ -389,7 +433,7 @@ export async function syncDoudianAuditObservation(
   }
 
   // 3) 只认「台账里确实提交过」的记录：这才是本流程的真实过审率
-  const ledgerBefore = readDoudianLedger().filter((e) => e.status === "submitted");
+  const ledgerBefore = readDoudianLedger(activeProfileId).filter((e) => e.status === "submitted");
   const ledgerKeySet = new Set(
     ledgerBefore.filter((e) => e.clueId).map((e) => `${String(e.productId)}#${Number(e.clueId)}`),
   );
@@ -409,9 +453,9 @@ export async function syncDoudianAuditObservation(
     auditReason: v.row.auditMsg || undefined,
     auditedAt: new Date().toISOString(),
   }));
-  const hit = updateDoudianLedgerAudit(auditRecords);
+  const hit = updateDoudianLedgerAudit(auditRecords, activeProfileId);
 
-  const ledger = readDoudianLedger().filter((e) => e.status === "submitted");
+  const ledger = readDoudianLedger(activeProfileId).filter((e) => e.status === "submitted");
   const statByClue = new Map<number, DoudianClueAuditStat>();
   const recentRejects: Array<{ clueName: string; reason: string; rawText: string; productId?: string }> = [];
 
@@ -482,7 +526,7 @@ export async function syncDoudianAuditObservation(
       });
     }
   }
-  const newlyBlacklisted = addDoudianClueBlacklist(toBlacklist);
+  const newlyBlacklisted = addDoudianClueBlacklist(toBlacklist, activeProfileId);
 
   const codeCount = new Map<number, number>();
   for (const row of res.rows) {
@@ -752,7 +796,7 @@ async function runClueBatchLoop(): Promise<void> {
     }
     if (currentClue.clueId) usedClueIds.add(Number(currentClue.clueId));
     if (currentClue.clueName) usedClueNames.add(String(currentClue.clueName).trim().toLowerCase());
-    const blacklist = readDoudianClueBlacklist();
+    const blacklist = readDoudianClueBlacklist(effectiveProfileId);
     if (isClueBlacklisted({ clueId: currentClue.clueId, name: currentClue.clueName }, blacklist)) {
       pushLog("warn", `商机「${currentClue.clueName}」在驳回黑名单中，自动切到下一个商机`);
       exhaustedClues.add(currentKey);
@@ -919,17 +963,22 @@ async function runClueBatchLoop(): Promise<void> {
     saveState();
 
     if (state.stats.consecutiveFailures >= cfg.maxConsecutiveFailures) {
-      state.pauseReason = `触发熔断：连续失败 ${state.stats.consecutiveFailures} 次，已自动暂停`;
-      pushLog("error", state.pauseReason);
-      state.stopRequested = true;
-      break;
+      const failCount = state.stats.consecutiveFailures;
+      state.stats.consecutiveFailures = 0;
+      state.pauseReason = `连续失败 ${failCount} 次，静默休眠 15 分钟后自动恢复`;
+      pushLog("warn", state.pauseReason);
+      saveState();
+      for (let w = 0; w < 15 * 60_000 && !state.stopRequested; w += 5_000) {
+        await sleep(5_000);
+      }
+      if (!state.stopRequested) state.pauseReason = undefined;
     }
 
     if (!cfg.dryRun && cfg.auditEveryN > 0 && submittedSinceLastAudit >= cfg.auditEveryN) {
       submittedSinceLastAudit = 0;
       try {
         await sleep(500);
-        await withTimeout(syncDoudianAuditObservation(cfg.profileId, 30), 210_000, "周期审核巡检超时");
+        await withTimeout(syncAuditObservation(cfg.profileId, 30), 210_000, "周期审核巡检超时");
       } catch (auditErr: any) {
         pushLog("warn", `周期审核巡检异常：${auditErr?.message || auditErr}`);
       }
@@ -945,6 +994,12 @@ async function runClueBatchLoop(): Promise<void> {
 async function runProductScanLoop(): Promise<void> {
   let submittedSinceLastAudit = 0;
   let consecutiveTransientErrors = 0;
+  let consecutiveRiskHits = 0;
+  let consecutiveOldProducts = 0;
+  let pagesSinceTopProbe = 0;
+  // 默认优先处理最新上架商品：启动时若断点 > 第 1 页，先回探第 1 页新品，之后每推进 5 页再自动回探第 1 页
+  let probeTopPageNext = state.cursor.currentPage > 1;
+  const ineligibleOldProductIds = new Set<string>();
 
   while (!state.stopRequested) {
     const cfg = state.config;
@@ -954,28 +1009,65 @@ async function runProductScanLoop(): Promise<void> {
       break;
     }
 
-    const page = state.cursor.currentPage;
-    pushLog("info", `拉取第 ${page} 页在售商品（pageSize=${cfg.pageSize}, keyword=${cfg.keyword || "全店"}）`);
-
-    const pageRes = await withTimeout(
-      fetchDoudianStoreProducts({
-        profileId: cfg.profileId,
-        keyword: cfg.keyword || undefined,
-        page,
-        pageSize: cfg.pageSize,
-      }),
-      45_000,
-      `拉取第 ${page} 页在售商品超时`,
+    const isTopProbe = probeTopPageNext && state.cursor.currentPage > 1;
+    const page = isTopProbe ? 1 : state.cursor.currentPage;
+    pushLog(
+      "info",
+      isTopProbe
+        ? `【新品优先】回探第 1 页最新上架商品（pageSize=${cfg.pageSize}，当前断点第 ${state.cursor.currentPage} 页）`
+        : `拉取第 ${page} 页在售商品（pageSize=${cfg.pageSize}, keyword=${cfg.keyword || "全店"}）`,
     );
+
+    let pageRes: Awaited<ReturnType<typeof fetchDoudianStoreProducts>>;
+    try {
+      pageRes = await withTimeout(
+        fetchDoudianStoreProducts({
+          profileId: cfg.profileId,
+          keyword: cfg.keyword || undefined,
+          page,
+          pageSize: cfg.pageSize,
+        }),
+        45_000,
+        `拉取第 ${page} 页在售商品超时`,
+      );
+    } catch (fetchErr: any) {
+      const errText = String(fetchErr?.message || fetchErr || "");
+      const isRisk = /10001010|风控|风险|频繁|验证/.test(errText);
+      const waitMin = isRisk ? 20 : 5;
+      state.pauseReason = `拉取第 ${page} 页商品异常，静默休眠 ${waitMin} 分钟后自动重试`;
+      pushLog("warn", `${state.pauseReason}：${errText}`);
+      saveState();
+      for (let w = 0; w < waitMin * 60_000 && !state.stopRequested; w += 5_000) {
+        await sleep(5_000);
+      }
+      if (!state.stopRequested) state.pauseReason = undefined;
+      continue;
+    }
+
+    // 页内按最新上架优先排序（上架时间降序，兜底按雪花商品 ID 降序）
+    pageRes.products.sort((a, b) => {
+      const ta = a.createTime || 0;
+      const tb = b.createTime || 0;
+      if (ta !== tb) return tb - ta;
+      return b.productId.localeCompare(a.productId);
+    });
 
     state.cursor.totalProducts = pageRes.total;
     if (!pageRes.products.length) {
-      state.pauseReason = `第 ${page} 页无更多商品，扫描完成`;
+      const roundWaitMs = Math.max(30 * 60_000, Number(cfg.idleWaitMs) || 30 * 60_000);
+      const roundWaitMin = Math.round(roundWaitMs / 60_000);
+      state.cursor.currentPage = 1;
+      state.pauseReason = `全店扫描一轮完成，静默休眠 ${roundWaitMin} 分钟后自动从第 1 页开启新一轮（自动捡漏新品与新商机）`;
       pushLog("info", state.pauseReason);
-      break;
+      saveState();
+      for (let w = 0; w < roundWaitMs && !state.stopRequested; w += 5_000) {
+        await sleep(5_000);
+      }
+      if (!state.stopRequested) state.pauseReason = undefined;
+      continue;
     }
 
-    const ledger = readDoudianLedger();
+    const ledger = readDoudianLedger(effectiveProfileId);
     // 一商品可挂多个强相关商机（默认 5 个，按「商品ID → 商机词对应表」逐个匹配并关联）
     const scanMaxCluesPerProduct = Math.max(1, Number(cfg.maxCluesPerProduct) || 5);
     const cluesByProd = new Map<string, Set<number>>();
@@ -994,9 +1086,29 @@ async function runProductScanLoop(): Promise<void> {
         .map(([pid]) => pid),
     );
 
+    // 若整页商品上架均超过 30 天（老品区间），直接跳过后续老品页，休眠后回到第 1 页继续扫新品
+    const over30Count = pageRes.products.filter((p) => p.isOver30Days || ineligibleOldProductIds.has(p.productId)).length;
+    if (over30Count === pageRes.products.length && page > 1) {
+      const roundWaitMs = Math.max(30 * 60_000, Number(cfg.idleWaitMs) || 30 * 60_000);
+      const roundWaitMin = Math.round(roundWaitMs / 60_000);
+      state.cursor.currentPage = 1;
+      consecutiveOldProducts = 0;
+      state.pauseReason = `第 ${page} 页起已全部为超 30 天老品，跳过后续老品页，静默休眠 ${roundWaitMin} 分钟后自动回到第 1 页扫新品`;
+      pushLog("info", state.pauseReason);
+      saveState();
+      for (let w = 0; w < roundWaitMs && !state.stopRequested; w += 5_000) {
+        await sleep(5_000);
+      }
+      if (!state.stopRequested) state.pauseReason = undefined;
+      continue;
+    }
+
     // Step 1 → Step 2: 整页一次性批量提词 + 去重搜商机 + 整页批量裁判（全页最多 1~2 次极简 AI 调用，高频缓存复用）
     const pendingPageProducts = pageRes.products.filter(
-      (p) => !(cfg.skipAlreadyAssociated && submittedProductIds.has(p.productId)),
+      (p) =>
+        !p.isOver30Days &&
+        !ineligibleOldProductIds.has(p.productId) &&
+        !(cfg.skipAlreadyAssociated && submittedProductIds.has(p.productId)),
     );
     const planByProductId = new Map<string, Awaited<ReturnType<typeof generateDoudianAssociatePlan>>["plans"][number]>();
     if (pendingPageProducts.length > 0) {
@@ -1013,6 +1125,8 @@ async function runProductScanLoop(): Promise<void> {
           150_000,
           `第 ${page} 页整页批量匹配商机超时`,
         );
+        consecutiveRiskHits = 0;
+        state.stats.consecutiveFailures = 0;
         state.stats.aiCallsUsed += pagePlanRes.aiCallsUsed;
         state.stats.aiCallsSaved += pagePlanRes.aiCallsSaved;
         state.stats.cacheHits += pagePlanRes.cacheHits;
@@ -1026,25 +1140,38 @@ async function runProductScanLoop(): Promise<void> {
       } catch (planErr: any) {
         const errText = String(planErr?.message || planErr || "");
         const isRisk = /10001010|风控|风险|频繁|验证/.test(errText);
+        if (isRisk) {
+          // 命中抖店静默频控时不计入熔断失败，也不高频重撞；直接静默休眠（20→30→60分钟），到期自动再试一次
+          consecutiveTransientErrors = 0;
+          consecutiveRiskHits++;
+          const cooldownMin = consecutiveRiskHits === 1 ? 20 : consecutiveRiskHits === 2 ? 30 : 60;
+          const cooldownMs = cooldownMin * 60_000;
+          pushLog("warn", `检测到抖店风控频控 (10001010A)，当前店先暂停请求，静默休眠 ${cooldownMin} 分钟后自动再试（第 ${consecutiveRiskHits} 次退避）...`);
+          saveState();
+          for (let w = 0; w < cooldownMs && !state.stopRequested; w += 5_000) {
+            await sleep(5_000);
+          }
+          continue;
+        }
         state.stats.totalFailed++;
         state.stats.consecutiveFailures++;
         consecutiveTransientErrors++;
         pushLog("error", `第 ${page} 页整页批量匹配异常：${errText}`);
         saveState();
         if (state.stats.consecutiveFailures >= cfg.maxConsecutiveFailures) {
-          state.pauseReason = `触发熔断：连续失败 ${state.stats.consecutiveFailures} 次，已自动暂停`;
-          pushLog("error", state.pauseReason);
-          state.stopRequested = true;
-          break;
-        }
-        if (isRisk) {
+          const failCount = state.stats.consecutiveFailures;
+          state.stats.consecutiveFailures = 0;
           consecutiveTransientErrors = 0;
-          pushLog("warn", "检测到抖店接口频控 (10001010A)，自动冷却 180 秒等待风控解除后再试...");
+          state.pauseReason = `连续异常 ${failCount} 次，静默休眠 15 分钟后自动恢复`;
+          pushLog("warn", state.pauseReason);
           saveState();
-          for (let w = 0; w < 180_000 && !state.stopRequested; w += 5_000) {
+          for (let w = 0; w < 15 * 60_000 && !state.stopRequested; w += 5_000) {
             await sleep(5_000);
           }
-        } else if (consecutiveTransientErrors >= 3) {
+          if (!state.stopRequested) state.pauseReason = undefined;
+          continue;
+        }
+        if (consecutiveTransientErrors >= 3) {
           consecutiveTransientErrors = 0;
           pushLog("warn", "逐品模式连续 3 次页面或超时异常，冷却 60 秒后继续...");
           for (let w = 0; w < 60_000 && !state.stopRequested; w += 5_000) {
@@ -1056,6 +1183,7 @@ async function runProductScanLoop(): Promise<void> {
     }
 
     // Step 3: 逐件执行本页已匹配好的商机关联提交
+    let wrappedToPage1 = false;
     for (const prod of pageRes.products) {
       if (state.stopRequested) break;
       if (cfg.maxItemsPerRun > 0 && state.cursor.processedInCurrentRun >= cfg.maxItemsPerRun) {
@@ -1063,6 +1191,10 @@ async function runProductScanLoop(): Promise<void> {
       }
 
       state.stats.totalScanned++;
+      if (prod.isOver30Days || ineligibleOldProductIds.has(prod.productId)) {
+        state.stats.totalSkipped++;
+        continue;
+      }
       if (cfg.skipAlreadyAssociated && submittedProductIds.has(prod.productId)) {
         state.stats.totalSkipped++;
         continue;
@@ -1116,6 +1248,7 @@ async function runProductScanLoop(): Promise<void> {
             state.stats.totalSubmitted++;
             state.stats.consecutiveFailures = 0;
             consecutiveTransientErrors = 0;
+            consecutiveOldProducts = 0;
             submittedSinceLastAudit++;
             submittedForThisProduct++;
             existingClues.add(pick.clueId);
@@ -1131,17 +1264,42 @@ async function runProductScanLoop(): Promise<void> {
             continue;
           }
           lastErrMsg = first?.message || "未知原因";
+          if (/近30天内首次上架新品|老品不支持/.test(lastErrMsg)) {
+            ineligibleOldProductIds.add(prod.productId);
+            break;
+          }
           if (!/未搜到该商品|未找到商机卡片|按钮不可用|缺少商机词/.test(lastErrMsg)) break;
         }
 
         if (!submitted) {
-          state.stats.totalFailed++;
-          const benign = /未搜到该商品|未找到商机卡片|无可勾选|按钮不可用/.test(lastErrMsg);
-          if (!benign) state.stats.consecutiveFailures++;
-          if (/未找到商机卡片|未找到「关联商品」按钮|未找到商品搜索框/.test(lastErrMsg)) {
-            consecutiveTransientErrors++;
+          if (/近30天内首次上架新品|老品不支持/.test(lastErrMsg)) {
+            state.stats.totalSkipped++;
+            consecutiveOldProducts++;
+            pushLog("info", `跳过老品 ${prod.productId}：${lastErrMsg}（连续老品 ${consecutiveOldProducts}/5）`);
+            if (consecutiveOldProducts >= 5 && page > 1) {
+              const roundWaitMs = Math.max(30 * 60_000, Number(cfg.idleWaitMs) || 30 * 60_000);
+              const roundWaitMin = Math.round(roundWaitMs / 60_000);
+              state.cursor.currentPage = 1;
+              consecutiveOldProducts = 0;
+              wrappedToPage1 = true;
+              state.pauseReason = `已触达超 30 天老品区间，自动跳过后续老品页，静默休眠 ${roundWaitMin} 分钟后回到第 1 页扫新品`;
+              pushLog("info", state.pauseReason);
+              saveState();
+              for (let w = 0; w < roundWaitMs && !state.stopRequested; w += 5_000) {
+                await sleep(5_000);
+              }
+              if (!state.stopRequested) state.pauseReason = undefined;
+              break;
+            }
+          } else {
+            state.stats.totalFailed++;
+            const benign = /未搜到该商品|未找到商机卡片|无可勾选|按钮不可用/.test(lastErrMsg);
+            if (!benign) state.stats.consecutiveFailures++;
+            if (/未找到商机卡片|未找到「关联商品」按钮|未找到商品搜索框/.test(lastErrMsg)) {
+              consecutiveTransientErrors++;
+            }
+            pushLog("warn", `商品 ${prod.productId} 执行失败（已试 ${validPicks.length} 个候选）：${lastErrMsg}`);
           }
-          pushLog("warn", `商品 ${prod.productId} 执行失败（已试 ${validPicks.length} 个候选）：${lastErrMsg}`);
         }
       } catch (err: any) {
         state.stats.totalFailed++;
@@ -1162,16 +1320,21 @@ async function runProductScanLoop(): Promise<void> {
       saveState();
 
       if (state.stats.consecutiveFailures >= cfg.maxConsecutiveFailures) {
-        state.pauseReason = `触发熔断：连续失败 ${state.stats.consecutiveFailures} 次，已自动暂停`;
-        pushLog("error", state.pauseReason);
-        state.stopRequested = true;
-        break;
+        const failCount = state.stats.consecutiveFailures;
+        state.stats.consecutiveFailures = 0;
+        state.pauseReason = `连续失败 ${failCount} 次，静默休眠 15 分钟后自动恢复`;
+        pushLog("warn", state.pauseReason);
+        saveState();
+        for (let w = 0; w < 15 * 60_000 && !state.stopRequested; w += 5_000) {
+          await sleep(5_000);
+        }
+        if (!state.stopRequested) state.pauseReason = undefined;
       }
 
       if (!cfg.dryRun && cfg.auditEveryN > 0 && submittedSinceLastAudit >= cfg.auditEveryN) {
         submittedSinceLastAudit = 0;
         try {
-          await withTimeout(syncDoudianAuditObservation(cfg.profileId, 30), 210_000, "周期审核巡检超时");
+          await withTimeout(syncAuditObservation(cfg.profileId, 30), 210_000, "周期审核巡检超时");
         } catch (auditErr: any) {
           pushLog("warn", `周期审核巡检异常：${auditErr?.message || auditErr}`);
         }
@@ -1183,8 +1346,17 @@ async function runProductScanLoop(): Promise<void> {
       }
     }
 
-    if (!state.stopRequested) {
-      state.cursor.currentPage++;
+    if (!state.stopRequested && !wrappedToPage1) {
+      if (isTopProbe) {
+        probeTopPageNext = false;
+        pagesSinceTopProbe = 0;
+      } else {
+        state.cursor.currentPage++;
+        pagesSinceTopProbe++;
+        if (pagesSinceTopProbe >= 5 && state.cursor.currentPage > 1) {
+          probeTopPageNext = true;
+        }
+      }
       saveState();
     }
   }
@@ -1192,118 +1364,265 @@ async function runProductScanLoop(): Promise<void> {
 
 async function runLoop(): Promise<void> {
   try {
-    if (state.config.mode === "clue-batch") {
-      await runClueBatchLoop();
-    } else {
-      await runProductScanLoop();
+    while (!state.stopRequested) {
+      try {
+        if (state.config.mode === "clue-batch") {
+          await runClueBatchLoop();
+        } else {
+          await runProductScanLoop();
+        }
+        // 若是正常达到本轮上限或用户手动停止，直接退出循环
+        break;
+      } catch (fatal: any) {
+        if (state.stopRequested) break;
+        state.pauseReason = `运行异常，静默休眠 5 分钟后自动自愈续跑：${fatal?.message || fatal}`;
+        pushLog("warn", state.pauseReason);
+        saveState();
+        for (let w = 0; w < 5 * 60_000 && !state.stopRequested; w += 5_000) {
+          await sleep(5_000);
+        }
+        if (!state.stopRequested) state.pauseReason = undefined;
+      }
     }
-  } catch (fatal: any) {
-    state.pauseReason = `运行异常暂停：${fatal?.message || fatal}`;
-    pushLog("error", state.pauseReason);
   } finally {
     state.running = false;
-    state.desiredRunning = false;
+    if (state.stopRequested) {
+      state.desiredRunning = false;
+    }
     state.stoppedAt = new Date().toISOString();
     saveState();
     loopPromise = null;
   }
 }
 
-export function startDoudianAutoRunner(
-  options: Partial<DoudianAutoRunnerConfig> & { resetCursor?: boolean } = {},
-): DoudianAutoRunnerState {
-  if (state.running) {
-    return getDoudianAutoRunnerStatus();
+  function start(
+    options: Partial<DoudianAutoRunnerConfig> & { resetCursor?: boolean } = {},
+  ): DoudianAutoRunnerState & { clueQueueTotal?: number } {
+    if (state.running) {
+      return getStatus();
+    }
+
+    const hasDynamicCat =
+      (Array.isArray(options.categoryKeywords) && options.categoryKeywords.length > 0) ||
+      options.autoFromStore === true;
+    const hasQueue = Array.isArray(options.clueQueue) && options.clueQueue.length > 0;
+    const nextMode: DoudianRunnerMode =
+      options.mode || (hasQueue || hasDynamicCat ? "clue-batch" : state.config.mode);
+
+    state.config = {
+      ...state.config,
+      ...Object.fromEntries(Object.entries(options).filter(([, v]) => v !== undefined)),
+      ...(effectiveProfileId ? { profileId: effectiveProfileId } : {}),
+      ...(hasDynamicCat && !hasQueue ? { clueQueue: [] } : {}),
+      mode: nextMode,
+    };
+
+    if (options.resetCursor || (hasDynamicCat && !hasQueue)) {
+      state.cursor.currentPage = options.startPage || 1;
+      state.cursor.clueIndex = 0;
+      state.cursor.drawerPage = 1;
+      state.cursor.submittedForCurrentClue = 0;
+    } else if (typeof options.startPage === "number" && options.startPage >= 1) {
+      state.cursor.currentPage = options.startPage;
+    }
+
+    state.cursor.processedInCurrentRun = 0;
+    state.stats.consecutiveFailures = 0;
+    state.running = true;
+    state.stopRequested = false;
+    state.desiredRunning = true;
+    state.startedAt = new Date().toISOString();
+    state.pauseReason = undefined;
+    pushLog(
+      "info",
+      nextMode === "clue-batch"
+        ? `启动 POD 卖点词主题批量运行：卖点词 [${state.config.categoryKeywords.join("、") || (state.config.autoFromStore ? "自动从本店商品提炼" : "自定义队列")}]，每词取 ${state.config.maxCluesPerCategory} 个商机，单词配额 ${state.config.maxItemsPerClue} 件，每次多选 ${state.config.batchSize} 件，单商品最多挂 ${state.config.maxCluesPerProduct || "不限"} 个商机，宽松模式=${state.config.relaxed !== false}，aiMode=${state.config.aiMode}，dryRun=${state.config.dryRun}，maxItemsPerRun=${state.config.maxItemsPerRun}`
+        : `启动逐品持续运行：第 ${state.cursor.currentPage} 页起，aiMode=${state.config.aiMode}，dryRun=${state.config.dryRun}，maxItemsPerRun=${state.config.maxItemsPerRun}`,
+    );
+    saveState();
+
+    loopPromise = runLoop();
+    return getStatus();
   }
 
-  const hasDynamicCat =
-    (Array.isArray(options.categoryKeywords) && options.categoryKeywords.length > 0) ||
-    options.autoFromStore === true;
-  const hasQueue = Array.isArray(options.clueQueue) && options.clueQueue.length > 0;
-  const nextMode: DoudianRunnerMode =
-    options.mode || (hasQueue || hasDynamicCat ? "clue-batch" : state.config.mode);
+  function stop(): DoudianAutoRunnerState & { clueQueueTotal?: number } {
+    state.desiredRunning = false;
+    if (state.running) {
+      state.stopRequested = true;
+      state.pauseReason = "用户手动请求停止（等待当前批次收尾）";
+      pushLog("info", state.pauseReason);
+      saveState();
+    }
+    return getStatus();
+  }
 
-  state.config = {
-    ...state.config,
-    ...Object.fromEntries(Object.entries(options).filter(([, v]) => v !== undefined)),
-    ...(hasDynamicCat && !hasQueue ? { clueQueue: [] } : {}),
-    mode: nextMode,
+  function getStatus(logLimit = 20): DoudianAutoRunnerState & { clueQueueTotal?: number } {
+    const summary = state.auditSummary
+      ? { ...state.auditSummary, recentRejects: state.auditSummary.recentRejects.slice(0, 5) }
+      : undefined;
+    const queue = Array.isArray(state.config.clueQueue) ? state.config.clueQueue : [];
+    return {
+      ...state,
+      config: { ...state.config, clueQueue: queue.slice(0, 20) },
+      clueQueueTotal: queue.length,
+      auditSummary: summary,
+      recentLogs: state.recentLogs.slice(0, Math.max(0, Math.min(80, logLimit))),
+      blacklistCount: readDoudianClueBlacklist(effectiveProfileId).length,
+    };
+  }
+
+  function scheduleStartupResume(delayMs: number): void {
+    if (!state.desiredRunning || state.running) return;
+    pushLog(
+      "info",
+      `检测到上次未正常结束的自动运行，${Math.round(delayMs / 1000)} 秒后自动续跑（断点：第 ${state.cursor.currentPage} 页 / 商机 ${state.cursor.clueIndex + 1}）`,
+    );
+    saveState();
+    setTimeout(() => {
+      if (state.running || !state.desiredRunning) return;
+      try {
+        start({});
+      } catch (err: any) {
+        pushLog("error", `自动续跑失败：${err?.message || err}`);
+        saveState();
+      }
+    }, delayMs);
+  }
+
+  return {
+    profileKey,
+    getState: () => state,
+    start,
+    stop,
+    getStatus,
+    syncAuditObservation,
+    scheduleStartupResume,
   };
-
-  if (options.resetCursor || (hasDynamicCat && !hasQueue)) {
-    state.cursor.currentPage = options.startPage || 1;
-    state.cursor.clueIndex = 0;
-    state.cursor.drawerPage = 1;
-    state.cursor.submittedForCurrentClue = 0;
-  } else if (typeof options.startPage === "number" && options.startPage >= 1) {
-    state.cursor.currentPage = options.startPage;
-  }
-
-  state.cursor.processedInCurrentRun = 0;
-  state.stats.consecutiveFailures = 0;
-  state.running = true;
-  state.stopRequested = false;
-  state.desiredRunning = true;
-  state.startedAt = new Date().toISOString();
-  state.pauseReason = undefined;
-  pushLog(
-    "info",
-    nextMode === "clue-batch"
-      ? `启动 POD 卖点词主题批量运行：卖点词 [${state.config.categoryKeywords.join("、") || (state.config.autoFromStore ? "自动从本店商品提炼" : "自定义队列")}]，每词取 ${state.config.maxCluesPerCategory} 个商机，单词配额 ${state.config.maxItemsPerClue} 件，每次多选 ${state.config.batchSize} 件，单商品最多挂 ${state.config.maxCluesPerProduct || "不限"} 个商机，宽松模式=${state.config.relaxed !== false}，aiMode=${state.config.aiMode}，dryRun=${state.config.dryRun}，maxItemsPerRun=${state.config.maxItemsPerRun}`
-      : `启动逐品持续运行：第 ${state.cursor.currentPage} 页起，aiMode=${state.config.aiMode}，dryRun=${state.config.dryRun}，maxItemsPerRun=${state.config.maxItemsPerRun}`,
-  );
-  saveState();
-
-  loopPromise = runLoop();
-  return getDoudianAutoRunnerStatus();
 }
 
-export function stopDoudianAutoRunner(): DoudianAutoRunnerState {
-  state.desiredRunning = false;
-  if (state.running) {
-    state.stopRequested = true;
-    state.pauseReason = "用户手动请求停止（等待当前批次收尾）";
-    pushLog("info", state.pauseReason);
-    saveState();
+type RunnerInstance = ReturnType<typeof createRunnerInstance>;
+const runnerInstances = new Map<string, RunnerInstance>();
+
+function resolveDefaultProfileKey(): string {
+  for (const [key, inst] of runnerInstances.entries()) {
+    if (inst.getState().running) return key;
   }
-  return getDoudianAutoRunnerStatus();
+  try {
+    const legacyFile = getLegacyStateFilePath();
+    if (fs.existsSync(legacyFile)) {
+      const parsed = JSON.parse(fs.readFileSync(legacyFile, "utf-8"));
+      const pid = String(parsed?.config?.profileId || "").trim();
+      if (pid) return pid;
+    }
+  } catch {
+    // ignore
+  }
+  return "default";
+}
+
+function getRunnerInstance(profileId?: string): RunnerInstance {
+  const key = profileId ? normalizeProfileKey(profileId) : resolveDefaultProfileKey();
+  let inst = runnerInstances.get(key);
+  if (!inst) {
+    inst = createRunnerInstance(key);
+    runnerInstances.set(key, inst);
+  }
+  return inst;
+}
+
+function buildActiveRunnersSummary() {
+  return Array.from(runnerInstances.values()).map((inst) => {
+    const s = inst.getState();
+    return {
+      profileId: s.config.profileId || inst.profileKey,
+      running: s.running,
+      desiredRunning: s.desiredRunning,
+      mode: s.config.mode,
+      currentPage: s.cursor.currentPage,
+      totalProducts: s.cursor.totalProducts,
+      totalSubmitted: s.stats.totalSubmitted,
+      processedInCurrentRun: s.cursor.processedInCurrentRun,
+      passRate: s.auditSummary?.runPassRate || s.auditSummary?.passRate,
+    };
+  });
+}
+
+export async function syncDoudianAuditObservation(
+  profileId?: string,
+  limit = 30,
+): Promise<DoudianAuditSummary> {
+  return getRunnerInstance(profileId).syncAuditObservation(profileId, limit);
+}
+
+export function startDoudianAutoRunner(
+  options: Partial<DoudianAutoRunnerConfig> & { resetCursor?: boolean } = {},
+): DoudianAutoRunnerState & { clueQueueTotal?: number; activeRunners?: ReturnType<typeof buildActiveRunnersSummary> } {
+  const inst = getRunnerInstance(options.profileId);
+  const status = inst.start(options);
+  return { ...status, activeRunners: buildActiveRunnersSummary() };
+}
+
+export function stopDoudianAutoRunner(
+  profileId?: string,
+): DoudianAutoRunnerState & { clueQueueTotal?: number; activeRunners?: ReturnType<typeof buildActiveRunnersSummary> } {
+  if (profileId) {
+    const status = getRunnerInstance(profileId).stop();
+    return { ...status, activeRunners: buildActiveRunnersSummary() };
+  }
+  let lastStatus: (DoudianAutoRunnerState & { clueQueueTotal?: number }) | null = null;
+  for (const inst of runnerInstances.values()) {
+    if (inst.getState().running || inst.getState().desiredRunning) {
+      lastStatus = inst.stop();
+    }
+  }
+  const fallback = lastStatus || getRunnerInstance().stop();
+  return { ...fallback, activeRunners: buildActiveRunnersSummary() };
 }
 
 /**
- * 客户端启动时调用：上次是在跑的状态（非正常退出/重启）就自动续跑，
- * 用户主动停止过的不会被拉起。
+ * 客户端启动时调用：扫描所有浏览器环境状态文件，自动续跑上次未正常结束的实例（错峰 3 秒拉起）。
  */
 export function resumeDoudianAutoRunnerOnStartup(delayMs = 20_000): void {
-  if (!state.desiredRunning || state.running) return;
-  pushLog(
-    "info",
-    `检测到上次未正常结束的自动运行，${Math.round(delayMs / 1000)} 秒后自动续跑（断点：第 ${state.cursor.currentPage} 页 / 商机 ${state.cursor.clueIndex + 1}）`,
-  );
-  saveState();
-  setTimeout(() => {
-    if (state.running || !state.desiredRunning) return;
-    try {
-      startDoudianAutoRunner({});
-    } catch (err: any) {
-      pushLog("error", `自动续跑失败：${err?.message || err}`);
-      saveState();
+  const dir = app?.getPath ? app.getPath("userData") : "/tmp";
+  const profileKeys = new Set<string>();
+  try {
+    if (fs.existsSync(dir)) {
+      for (const name of fs.readdirSync(dir)) {
+        if (name === "doudian-associate-runner-state.json") {
+          try {
+            const parsed = JSON.parse(fs.readFileSync(path.join(dir, name), "utf-8"));
+            const pid = String(parsed?.config?.profileId || "").trim();
+            profileKeys.add(pid || "default");
+          } catch {
+            // ignore
+          }
+        } else if (
+          name.startsWith("doudian-associate-runner-state.") &&
+          name.endsWith(".json")
+        ) {
+          const key = name.slice("doudian-associate-runner-state.".length, -".json".length);
+          if (key) profileKeys.add(key);
+        }
+      }
     }
-  }, delayMs);
+  } catch {
+    // ignore
+  }
+  if (profileKeys.size === 0) profileKeys.add(resolveDefaultProfileKey());
+  let index = 0;
+  for (const key of profileKeys) {
+    const inst = getRunnerInstance(key);
+    if (inst.getState().desiredRunning && !inst.getState().running) {
+      inst.scheduleStartupResume(delayMs + index * 3_000);
+      index++;
+    }
+  }
 }
 
-export function getDoudianAutoRunnerStatus(logLimit = 20): DoudianAutoRunnerState & { clueQueueTotal?: number } {
-  // 只回最近 N 条日志：admin 每 5 秒轮询一次，80 条日志会让响应变成几十 KB。
-  const summary = state.auditSummary
-    ? { ...state.auditSummary, recentRejects: state.auditSummary.recentRejects.slice(0, 5) }
-    : undefined;
-  // 商机池放宽后可能有上百个商机，每个还带必填词表；status 只回前 20 个 + 总数，避免轮询响应过大。
-  const queue = Array.isArray(state.config.clueQueue) ? state.config.clueQueue : [];
-  return {
-    ...state,
-    config: { ...state.config, clueQueue: queue.slice(0, 20) },
-    clueQueueTotal: queue.length,
-    auditSummary: summary,
-    recentLogs: state.recentLogs.slice(0, Math.max(0, Math.min(80, logLimit))),
-    blacklistCount: readDoudianClueBlacklist().length,
-  };
+export function getDoudianAutoRunnerStatus(
+  logLimit = 20,
+  profileId?: string,
+): DoudianAutoRunnerState & { clueQueueTotal?: number; activeRunners?: ReturnType<typeof buildActiveRunnersSummary> } {
+  const status = getRunnerInstance(profileId).getStatus(logLimit);
+  return { ...status, activeRunners: buildActiveRunnersSummary() };
 }
