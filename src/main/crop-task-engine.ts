@@ -183,37 +183,121 @@ function computeCropRegion(
   return { left, top, width: cropWidth, height: cropHeight };
 }
 
-/** 单个方案：sharp 裁剪到临时文件 */
+function normalizePlanMode(raw: any): "rect" | "circle" | "rotate" {
+  const m = String(raw || "").trim().toLowerCase();
+  if (m === "circle" || m === "rotate") return m;
+  return "rect";
+}
+
+function normalizePlanRotate(raw: any): 0 | 90 | 180 | 270 {
+  const n = ((Math.round(Number(raw) || 0) % 360) + 360) % 360;
+  if (n === 90 || n === 180 || n === 270) return n;
+  return 0;
+}
+
+/** 单个方案：客户端本机 sharp 执行旋转 / 比例裁剪 / 圆形透明 PNG 裁剪 */
 async function cropOne(
   sourceBuffer: Buffer,
   plan: CropPlan,
   originalExt: string,
-): Promise<{ filePath: string; width: number; height: number }> {
-  const meta = await sharp(sourceBuffer, { limitInputPixels: false, failOn: "none" })
-    .metadata();
+): Promise<{ filePath: string; width: number; height: number; ext: string }> {
+  const mode = normalizePlanMode(plan.mode);
+  const rotateDeg = normalizePlanRotate(plan.rotate);
+
+  // 先按 EXIF 规范化原图方向；若有 90/180/270 顺时针旋转则在内存中先完成旋转，确保宽高与后续裁剪坐标一致
+  let workingBuffer = sourceBuffer;
+  if (rotateDeg > 0) {
+    const exifNormalized = await sharp(sourceBuffer, {
+      limitInputPixels: false,
+      failOn: "none",
+    })
+      .rotate()
+      .toBuffer();
+    workingBuffer = await sharp(exifNormalized, {
+      limitInputPixels: false,
+      failOn: "none",
+    })
+      .rotate(rotateDeg)
+      .toBuffer();
+  }
+
+  const meta = await sharp(workingBuffer, {
+    limitInputPixels: false,
+    failOn: "none",
+  }).metadata();
   const srcWidth = meta.width || 0;
   const srcHeight = meta.height || 0;
   if (!srcWidth || !srcHeight) throw new Error("无法读取原图尺寸");
 
-  const region = computeCropRegion(
-    srcWidth,
-    srcHeight,
-    plan.aspectRatio,
-    plan.width,
-    plan.height,
-  );
-  const ext = originalExt || "jpg";
+  // 圆形裁剪强制输出透明 PNG，避免四角出现白/黑底；其余沿用原格式
+  const ext = mode === "circle" ? "png" : originalExt || "jpg";
   const outPath = path.join(
     os.tmpdir(),
     `crop-audit-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`,
   );
 
-  let pipeline = sharp(sourceBuffer, { limitInputPixels: false, failOn: "none" })
-    .extract(region)
-    .rotate();
+  if (mode === "rotate") {
+    let pipeline = sharp(workingBuffer, {
+      limitInputPixels: false,
+      failOn: "none",
+    });
+    if (ext === "png") pipeline = pipeline.png({ compressionLevel: 8 });
+    else if (ext === "webp") pipeline = pipeline.webp({ quality: 92 });
+    else pipeline = pipeline.jpeg({ quality: 92, mozjpeg: true });
+    const info = await pipeline.toFile(outPath);
+    return { filePath: outPath, width: info.width, height: info.height, ext };
+  }
+
+  if (mode === "circle") {
+    const side = Math.min(srcWidth, srcHeight);
+    const left = Math.floor((srcWidth - side) / 2);
+    const top = Math.floor((srcHeight - side) / 2);
+    const targetSize =
+      plan.width && plan.width > 0 ? Math.min(plan.width, side) : side;
+    const r = targetSize / 2;
+    const circleSvg = Buffer.from(
+      `<svg width="${targetSize}" height="${targetSize}" xmlns="http://www.w3.org/2000/svg"><circle cx="${r}" cy="${r}" r="${r}" fill="#ffffff"/></svg>`,
+    );
+
+    let pipeline = sharp(workingBuffer, {
+      limitInputPixels: false,
+      failOn: "none",
+    })
+      .extract({ left, top, width: side, height: side })
+      .ensureAlpha();
+    if (targetSize !== side) {
+      pipeline = pipeline.resize(targetSize, targetSize, {
+        fit: "cover",
+        position: "centre",
+      });
+    }
+    pipeline = pipeline
+      .composite([{ input: circleSvg, blend: "dest-in" }])
+      .png({ compressionLevel: 8 });
+    const info = await pipeline.toFile(outPath);
+    return { filePath: outPath, width: info.width, height: info.height, ext };
+  }
+
+  const region = computeCropRegion(
+    srcWidth,
+    srcHeight,
+    Number(plan.aspectRatio) || 1,
+    plan.width,
+    plan.height,
+  );
+  let pipeline = sharp(workingBuffer, {
+    limitInputPixels: false,
+    failOn: "none",
+  }).extract(region);
+  if (rotateDeg === 0) {
+    pipeline = pipeline.rotate();
+  }
   // 指定目标像素时缩放到目标尺寸（cover 保证不留白）
   if (plan.width && plan.height) {
-    pipeline = pipeline.resize(plan.width, plan.height, { fit: "cover", position: "centre" });
+    pipeline = pipeline.resize(plan.width, plan.height, {
+      fit: "cover",
+      position: "centre",
+    });
   } else if (plan.width && !plan.height) {
     pipeline = pipeline.resize({ width: plan.width, withoutEnlargement: true });
   }
@@ -223,7 +307,7 @@ async function cropOne(
   else pipeline = pipeline.jpeg({ quality: 92, mozjpeg: true });
 
   const info = await pipeline.toFile(outPath);
-  return { filePath: outPath, width: info.width, height: info.height };
+  return { filePath: outPath, width: info.width, height: info.height, ext };
 }
 
 // ── 引擎主体 ───────────────────────────────────────────────────────────────
@@ -380,9 +464,11 @@ class CropTaskEngine {
         for (const plan of pendingPlans) {
           let croppedPath = "";
           try {
+            const planMode = normalizePlanMode(plan.mode);
+            const planRotate = normalizePlanRotate(plan.rotate);
             const cropped = await cropOne(sourceBuffer, plan, originalExt);
             croppedPath = cropped.filePath;
-            const fileName = `crop_${task.taskId.slice(0, 8)}_${plan.key}_${cropped.width}x${cropped.height}.${originalExt}`;
+            const fileName = `crop_${task.taskId.slice(0, 8)}_${plan.key}_${cropped.width}x${cropped.height}.${cropped.ext}`;
             const uploaded = await uploadToMaterialLibrary(croppedPath, fileName, {
               // 关键：裁剪产物必须是图库贴纸（sticker 表），否则进 crawler_material 表
               // 在图库页看不到，且 addRelatedImages 关联也会指向不存在的 sticker id。
@@ -397,10 +483,12 @@ class CropTaskEngine {
                 cropTaskId: task.taskId,
                 cropBatchId: task.batchId,
                 cropConfigKey: plan.key,
+                cropMode: planMode,
+                cropRotate: planRotate,
                 cropConfigSnapshot: plan,
                 originalId: task.originalId,
                 originalUrl: task.originalUrl,
-                sourceAspectRatio: plan.aspectRatio,
+                sourceAspectRatio: plan.aspectRatio ?? 1,
                 generatedWidth: cropped.width,
                 generatedHeight: cropped.height,
               },

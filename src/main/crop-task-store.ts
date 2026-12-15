@@ -17,7 +17,9 @@ import { resolveAvailableDatabasePath } from "./localDatabase";
 export interface CropPlan {
   key: string;
   label?: string;
-  aspectRatio: number;
+  mode?: "rect" | "circle" | "rotate";
+  rotate?: number;
+  aspectRatio?: number;
   width?: number;
   height?: number;
 }

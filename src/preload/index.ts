@@ -146,6 +146,9 @@ const api = {
   }) => ipcRenderer.invoke("video-template:enqueue-render", payload),
   cancelVideoTemplateRender: (jobId: string) =>
     ipcRenderer.invoke("video-template:cancel-render", jobId),
+  getAiTtsStatus: () => ipcRenderer.invoke("ai-tts:get-status"),
+  processAiTtsAudio: (payload: Record<string, any>) =>
+    ipcRenderer.invoke("ai-tts:process-audio", payload),
   openPath: (path: string) => ipcRenderer.invoke("open-path", path),
   // 文件下载相关方法
   downloadFile: (url: string) => ipcRenderer.invoke("download-file", url),

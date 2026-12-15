@@ -165,12 +165,18 @@ export function validateDoudianTitle(
 const HISTORICAL_POLLUTION_PREFIX_RE =
   /^(?:线条少女动漫款|线条少女|线条|动漫人物显卡支架|人物显卡支架|显卡支架|修仙动漫周边|修仙周边|修仙|二次元键盘垫|二次元键盘|键盘)+/;
 
+const HISTORICAL_POLLUTION_SUFFIX_RE =
+  /(?:CVJ薇薇安带麦(?:专业|耳机)?|CVJ薇(?:人物显卡耳机|薇安键盘磁轴|薇安)?|人物显卡耳机|蓝牙耳机大黄蜂|大黄蜂蓝牙耳机|蓝牙耳机|蓝牙耳|FP磁轴|键盘磁轴|磁轴|键盘专用|桌键盘|显卡支架|带麦专业|带麦耳机|我不是垫神|不是垫神|垫神|炽鼠|承影|剑匠|雨伞|小玩意|墙纸|电箱)+$/i;
+
 export function sanitizeHistoricalPollutedTitle(rawTitle: string): string {
   const raw = String(rawTitle || "").trim();
   if (!raw) return "";
-  // 仅当商品主品类是鼠标垫/桌垫/地垫/马克杯（非真显卡支架/真键盘）时剥离头部污染词
-  if (/(鼠标垫|电脑垫|桌垫|键盘垫|地垫|门垫|脚垫|马克杯|水杯|咖啡杯)/.test(raw)) {
-    const cleaned = raw.replace(HISTORICAL_POLLUTION_PREFIX_RE, "").trim();
+  // 仅当商品主品类是鼠标垫/桌垫/地垫/马克杯/挂画/毛毯（非真显卡支架/真耳机/真键盘）时剥离头尾污染词
+  if (/(鼠标垫|电脑垫|桌垫|键盘垫|地垫|门垫|脚垫|马克杯|水杯|咖啡杯|挂画|装饰画|毛毯|盖毯)/.test(raw)) {
+    const cleaned = raw
+      .replace(HISTORICAL_POLLUTION_PREFIX_RE, "")
+      .replace(HISTORICAL_POLLUTION_SUFFIX_RE, "")
+      .trim();
     if (cleaned.length >= 6) return cleaned;
   }
   return raw;

@@ -280,6 +280,7 @@ const appLaunchStartedAt = Date.now();
 
 // type ImageToolModule = typeof import("./image-tool");
 type VideoTemplateModule = typeof import("./video-template");
+type AiTtsModule = typeof import("./ai-tts");
 type AutoBrowserModule = typeof import("./auto-browser");
 type ServerModule = typeof import("./server");
 type LocalDatabaseModule = typeof import("./localDatabase");
@@ -288,6 +289,7 @@ type SharpFactory = typeof import("sharp");
 
 // let imageToolModulePromise: Promise<ImageToolModule> | null = null;
 let videoTemplateModulePromise: Promise<VideoTemplateModule> | null = null;
+let aiTtsModulePromise: Promise<AiTtsModule> | null = null;
 let autoBrowserModulePromise: Promise<AutoBrowserModule> | null = null;
 let serverModulePromise: Promise<ServerModule> | null = null;
 let localDatabaseModulePromise: Promise<LocalDatabaseModule> | null = null;
@@ -334,6 +336,20 @@ async function getVideoTemplateModule() {
   }
 
   return videoTemplateModulePromise;
+}
+
+async function getAiTtsModule() {
+  if (!aiTtsModulePromise) {
+    aiTtsModulePromise = import("./ai-tts").then((module) => {
+      module.configureAiTts({
+        getWorkspaceDirectory: () =>
+          (store.get("workspaceDirectory", "") as string) || "",
+      });
+      return module;
+    });
+  }
+
+  return aiTtsModulePromise;
 }
 
 async function getAutoBrowserModule() {
@@ -2536,6 +2552,16 @@ ipcMain.handle(
     return await cancelVideoTemplateRender(jobId);
   },
 );
+
+ipcMain.handle("ai-tts:get-status", async () => {
+  const { getAiTtsStatus } = await getAiTtsModule();
+  return getAiTtsStatus();
+});
+
+ipcMain.handle("ai-tts:process-audio", async (_event, payload: any) => {
+  const { processTtsAudio } = await getAiTtsModule();
+  return await processTtsAudio(payload || {});
+});
 
 ipcMain.handle("open-path", async (_event, path: string) => {
   if (!path || typeof path !== "string") {

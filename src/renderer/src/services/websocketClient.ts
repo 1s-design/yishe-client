@@ -114,6 +114,8 @@ const PLUGIN_KEY_ALIASES: Record<string, string> = {
   "yishe-images": "image-processing",
   remotion: "video-template",
   "remotion-video": "video-template",
+  tts: "ai-tts",
+  "ai-voice": "ai-tts",
 };
 const LEGACY_SERVICE_KEYS: Record<string, string> = {
   "ps-automation": "photoshop",
@@ -121,6 +123,7 @@ const LEGACY_SERVICE_KEYS: Record<string, string> = {
   "image-processing": "images",
   "local-service": "localService",
   "video-template": "video-template",
+  "ai-tts": "ai-tts",
   "file-download": "fileDownload",
 };
 
@@ -553,6 +556,7 @@ const RUNTIME_REPORTING_SERVICE_KEYS = new Set([
   "uploader",
   "image-processing",
   "video-template",
+  "ai-tts",
   "file-download",
   "media-collect",
   "client-log",
@@ -3419,6 +3423,157 @@ async function reportRemotionRecordStatus(
   }
 
   return response.json().catch(() => null);
+}
+
+async function getAiTtsRuntime() {
+  const checkedAt = new Date().toISOString();
+  const startedAt = Date.now();
+  try {
+    const nativeApi = getNativeApi() as any;
+    if (!nativeApi?.getAiTtsStatus) {
+      return {
+        label: "AI 语音处理引擎",
+        connected: false,
+        available: false,
+        status: "disconnected" as const,
+        state: "offline" as const,
+        busy: false,
+        message: "当前客户端不支持 AI 语音本地处理",
+        endpoint: "electron://ai-tts",
+        lastCheckedAt: checkedAt,
+        lastError: "missing ipc handler",
+        supportedCommands: ["refreshRuntime", "processAudio"],
+        details: {},
+      };
+    }
+    const status = await nativeApi.getAiTtsStatus();
+    const busy = Boolean(status?.busy);
+    return {
+      label: "AI 语音处理引擎",
+      connected: true,
+      available: Boolean(status?.available !== false),
+      status: "connected" as const,
+      state: (busy ? "busy" : "idle") as "busy" | "idle",
+      busy,
+      message: String(status?.message || "AI 语音客户端引擎就绪"),
+      endpoint: "electron://ai-tts",
+      lastCheckedAt: checkedAt,
+      lastError: status?.lastError || null,
+      supportedCommands: ["refreshRuntime", "processAudio"],
+      details: {
+        ffmpegAvailable: Boolean(status?.ffmpegAvailable),
+        ffprobeAvailable: Boolean(status?.ffprobeAvailable),
+        workspaceDir: status?.workspaceDir || null,
+        activeJobs: Number(status?.activeJobs || 0),
+        completedCount: Number(status?.completedCount || 0),
+        failedCount: Number(status?.failedCount || 0),
+        heartbeatLatencyMs: Date.now() - startedAt,
+      },
+    };
+  } catch (error: any) {
+    return {
+      label: "AI 语音处理引擎",
+      connected: false,
+      available: false,
+      status: "error" as const,
+      state: "error" as const,
+      busy: false,
+      message: error?.message || "获取 AI 语音引擎状态失败",
+      endpoint: "electron://ai-tts",
+      lastCheckedAt: checkedAt,
+      lastError: error?.message || String(error),
+      supportedCommands: ["refreshRuntime", "processAudio"],
+      details: {},
+    };
+  }
+}
+
+async function reportAiTtsRecordStatus(
+  recordId: string,
+  payload: Record<string, any>,
+) {
+  const token = await getTokenFromClient();
+  const response = await fetch(
+    `${getRemoteApiBase()}/ai/tts-record/${encodeURIComponent(recordId)}/client-report`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(payload),
+    },
+  );
+  if (!response.ok) {
+    const json = await response.json().catch(() => ({}));
+    throw new Error(
+      String(json?.message || json?.msg || `AI 语音状态回传失败: ${response.status}`),
+    );
+  }
+  return response.json().catch(() => null);
+}
+
+async function executeAiTtsProcessAudio(command: ServiceCommandEnvelope) {
+  const payload = command.payload || {};
+  const recordId = String(payload.recordId || "").trim();
+  if (!recordId) {
+    throw new Error("缺少 recordId");
+  }
+  const nativeApi = getNativeApi() as any;
+  if (!nativeApi?.processAiTtsAudio) {
+    throw new Error("客户端未提供 ai-tts:process-audio 能力");
+  }
+
+  if (socket?.connected) {
+    socket.emit("ai-tts-record-status", {
+      recordId,
+      commandId: command.commandId || null,
+      status: "processing",
+      reportedAt: new Date().toISOString(),
+    });
+  }
+
+  const result = await nativeApi.processAiTtsAudio({
+    recordId,
+    text: payload.text || "",
+    audioBase64: payload.audioBase64 || null,
+    sourceUrl: payload.sourceUrl || null,
+    format: payload.format || "wav",
+    options: payload.options || {},
+  });
+
+  const reportBody = {
+    commandId: command.commandId || null,
+    status: result?.status || "failed",
+    url: result?.url || null,
+    resultUrl: result?.resultUrl || null,
+    localPath: result?.localPath || null,
+    format: result?.format || payload.format || "wav",
+    duration: typeof result?.duration === "number" ? result.duration : null,
+    subtitle: result?.subtitle || null,
+    elapsedMs: typeof result?.elapsedMs === "number" ? result.elapsedMs : null,
+    engine: result?.engine || "yishe-client-ai-tts",
+    errorMessage: result?.errorMessage || null,
+  };
+
+  await reportAiTtsRecordStatus(recordId, reportBody);
+
+  if (socket?.connected) {
+    socket.emit("ai-tts-record-status", {
+      recordId,
+      ...reportBody,
+      reportedAt: new Date().toISOString(),
+    });
+  }
+
+  return {
+    success: reportBody.status === "success",
+    message:
+      reportBody.status === "success"
+        ? `AI 语音客户端处理完成 (${reportBody.elapsedMs ?? 0}ms)`
+        : reportBody.errorMessage || "AI 语音客户端处理失败",
+    data: reportBody,
+  };
 }
 
 function normalizeRemotionRecordProgress(progress: unknown) {
@@ -10790,6 +10945,31 @@ return { captured, finalUrl, matchedText, stage, filterIssues };
       }
 
       throw new Error(`未实现的 Video Template 命令: ${command.action}`);
+    },
+  });
+
+  registerLocalService({
+    key: "ai-tts",
+    pluginKey: "ai-tts",
+    label: "AI 语音处理引擎",
+    getRuntime: getAiTtsRuntime,
+    execute: async (command) => {
+      if (command.action === "refreshRuntime") {
+        const runtime = await syncServiceRuntime("ai-tts");
+        return {
+          success: !!runtime?.available,
+          message: runtime?.message || "AI 语音引擎运行状态已刷新",
+          data: { runtime },
+        };
+      }
+
+      if (command.action === "processAudio") {
+        const result = await executeAiTtsProcessAudio(command);
+        await syncServiceRuntime("ai-tts");
+        return result;
+      }
+
+      throw new Error(`未实现的 AI 语音命令: ${command.action}`);
     },
   });
 

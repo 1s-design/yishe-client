@@ -20,6 +20,8 @@ import {
   fetchDoudianAuditRecords,
   fetchDoudianStoreProducts,
   generateDoudianAssociatePlan,
+  isBrowserHangOrDisconnectError,
+  recoverDoudianBrowser,
 } from "./opportunity-associate";
 import {
   addDoudianClueBlacklist,
@@ -511,17 +513,22 @@ function createRunnerInstance(profileKey: string) {
       decided > 0 ? `${Math.round((stat.passed / decided) * 100)}% (${stat.passed}/${decided})` : "待出结果";
   }
 
-  // 4) 精准拉黑：该商机自身提交里 ≥6 条驳回且 0 条通过才拉黑。
-  //    阈值放高是因为「一商品可挂多商机」后单商机样本变多，2 条就拉黑会把池子自己耗干。
-  const autoBlacklistMinRejects = 6;
+  // 4) 精准实时止损拉黑：
+  //    - 0 通过且已驳回 ≥5 条；或
+  //    - 已出结果 ≥8 条且通过率 ≤25%（防止像「大黄蜂蓝牙耳机 2/30」「电竞键盘 10/59」这类低效商机持续空耗配额与污染标题）
+  const autoBlacklistMinRejects = 5;
   const toBlacklist: Array<{ clueId?: number; clueName: string; reason: string; addedAt: string }> = [];
   for (const stat of statByClue.values()) {
-    if (stat.rejected >= autoBlacklistMinRejects && stat.passed === 0) {
+    const statDecided = stat.passed + stat.rejected;
+    const zeroPassBad = stat.rejected >= autoBlacklistMinRejects && stat.passed === 0;
+    const lowRateBad = statDecided >= 8 && stat.passed / statDecided <= 0.25;
+    if (zeroPassBad || lowRateBad) {
       const latestReject = ledger.find((e) => Number(e.clueId) === stat.clueId && e.auditStatus === "rejected");
+      const ratePct = statDecided > 0 ? Math.round((stat.passed / statDecided) * 100) : 0;
       toBlacklist.push({
         clueId: stat.clueId,
         clueName: stat.clueName,
-        reason: `该商机 ${stat.rejected} 条驳回 0 条通过：${latestReject?.auditReason || "商品与商机相关性低"}`,
+        reason: `该商机过审率过低 ${ratePct}% (${stat.passed}/${statDecided})：${latestReject?.auditReason || "类目不匹配或相关性低"}`,
         addedAt: new Date().toISOString(),
       });
     }
@@ -941,6 +948,18 @@ async function runClueBatchLoop(): Promise<void> {
       consecutiveTransientErrors++;
       perClueFailures++;
       pushLog("error", `商机「${currentClue.clueName}」批量执行异常：${err?.message || err}`);
+      if (isBrowserHangOrDisconnectError(err) && !state.stopRequested) {
+        pushLog("warn", "检测到浏览器假死或连接断开，正在自动关闭并重新拉起抖店窗口...");
+        saveState();
+        try {
+          await recoverDoudianBrowser(cfg.profileId);
+          pushLog("info", "抖店浏览器窗口已自动重启并恢复，继续执行");
+          consecutiveTransientErrors = 0;
+          perClueFailures = Math.max(0, perClueFailures - 1);
+        } catch (recErr: any) {
+          pushLog("warn", `浏览器自动重启失败：${recErr?.message || recErr}`);
+        }
+      }
       if (perClueFailures >= 2) {
         pushLog("warn", `商机「${currentClue.clueName}」连续异常 ${perClueFailures} 次，自动跳过并切到下一个商机`);
         state.cursor.clueIndex++;
@@ -1363,6 +1382,7 @@ async function runProductScanLoop(): Promise<void> {
 }
 
 async function runLoop(): Promise<void> {
+  let consecutiveBrowserRecoveries = 0;
   try {
     while (!state.stopRequested) {
       try {
@@ -1375,6 +1395,23 @@ async function runLoop(): Promise<void> {
         break;
       } catch (fatal: any) {
         if (state.stopRequested) break;
+        if (isBrowserHangOrDisconnectError(fatal) && consecutiveBrowserRecoveries < 3) {
+          consecutiveBrowserRecoveries += 1;
+          state.pauseReason = `检测到浏览器假死/超时，正在自动重启窗口（第 ${consecutiveBrowserRecoveries}/3 次自愈）`;
+          pushLog("warn", `${state.pauseReason}：${fatal?.message || fatal}`);
+          saveState();
+          try {
+            await recoverDoudianBrowser(state.config.profileId);
+            pushLog("info", "抖店浏览器窗口已自动重新拉起并聚焦，3 秒后立即续跑");
+            state.pauseReason = undefined;
+            saveState();
+            await sleep(3_000);
+            continue;
+          } catch (recErr: any) {
+            pushLog("warn", `浏览器自动重启失败，转入静默休眠重试：${recErr?.message || recErr}`);
+          }
+        }
+        consecutiveBrowserRecoveries = 0;
         state.pauseReason = `运行异常，静默休眠 5 分钟后自动自愈续跑：${fatal?.message || fatal}`;
         pushLog("warn", state.pauseReason);
         saveState();

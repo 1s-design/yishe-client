@@ -112,15 +112,72 @@ export async function runBrowserScript<T = any>(
   return resp.body?.data?.result?.value as T;
 }
 
+const FOCUS_THROTTLE_MS = 60_000;
+const lastFocusAtByProfile = new Map<string, number>();
+
+export function isBrowserHangOrDisconnectError(err: unknown): boolean {
+  const msg = String((err as any)?.message || err || "");
+  return /浏览器脚本执行硬超时|获取浏览器页面列表超时|重连浏览器环境超时|未检测到已打开的浏览器页面|浏览器实例未启动或未连接|Target closed|Target crashed|Page crashed|Session closed|Execution context was destroyed|Protocol error|ECONNREFUSED|Browser has been closed|Page closed/i.test(
+    msg,
+  );
+}
+
+export async function focusDoudianBrowserWindow(
+  profileId?: string,
+  force = false,
+): Promise<void> {
+  const key = profileId || "default";
+  const now = Date.now();
+  if (!force) {
+    const last = lastFocusAtByProfile.get(key) || 0;
+    if (now - last < FOCUS_THROTTLE_MS) return;
+  }
+  lastFocusAtByProfile.set(key, now);
+  try {
+    const mod = await getAutoBrowser();
+    await withHardTimeout(
+      mod.invokeAutoBrowserRoute({
+        method: "POST",
+        path: "/api/browser/focus",
+        body: profileId ? { profileId } : {},
+      }),
+      10_000,
+      "唤醒聚焦浏览器窗口超时",
+    );
+  } catch {
+    // 聚焦失败不阻断后续执行
+  }
+}
+
 export async function ensureDoudianPageIndex(
   profileId?: string,
   forceReconnect = false,
+  allowAutoRecover = true,
 ): Promise<{
   pageIndex: number;
   profileId?: string;
 }> {
   const mod = await getAutoBrowser();
   const query = profileId ? { profileId } : undefined;
+  let didReconnect = false;
+
+  if (forceReconnect) {
+    try {
+      await withHardTimeout(
+        mod.invokeAutoBrowserRoute({
+          method: "POST",
+          path: "/api/browser/close",
+          body: profileId ? { profileId } : {},
+        }),
+        12_000,
+        "关闭异常浏览器实例超时",
+      );
+      await new Promise((r) => setTimeout(r, 1200));
+    } catch {
+      // 忽略关闭失败，继续尝试重连
+    }
+  }
+
   let pagesResp = forceReconnect
     ? { ok: false, body: { data: [] } }
     : await withHardTimeout(
@@ -131,16 +188,17 @@ export async function ensureDoudianPageIndex(
         }),
         20_000,
         "获取浏览器页面列表超时",
-      );
+      ).catch(() => ({ ok: false, body: { data: [] } }));
 
   if (!pagesResp.ok || !Array.isArray(pagesResp.body?.data) || pagesResp.body.data.length === 0) {
+    didReconnect = true;
     await withHardTimeout(
       mod.invokeAutoBrowserRoute({
         method: "POST",
         path: "/api/browser/connect",
         body: profileId ? { profileId } : {},
       }),
-      25_000,
+      45_000,
       "重连浏览器环境超时",
     );
     await new Promise((r) => setTimeout(r, 2500));
@@ -169,23 +227,43 @@ export async function ensureDoudianPageIndex(
   const pageIndex = Number(preferred.pageIndex ?? preferred.index ?? 0);
   const resolvedProfileId = profileId || String(preferred.profileId || "").trim() || undefined;
 
+  // 自动唤醒最小化/后台休眠窗口，防止 macOS 节流导致脚本硬超时
+  await focusDoudianBrowserWindow(resolvedProfileId, didReconnect);
+
   if (!String(preferred.url || "").includes("fxg.jinritemai.com")) {
-    await runBrowserScript(
-      resolvedProfileId,
-      pageIndex,
-      `try {
-         await page.goto(${JSON.stringify(DOUDIAN_SEARCH_URL + "?clueChannel=bu_all")}, { waitUntil: 'commit', timeout: 20000 });
-       } catch (e) {
-         if (!String(e?.message || e).includes('ERR_ABORTED') || !page.url().includes('fxg.jinritemai.com')) throw e;
-       }
-       await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => null);
-       await page.waitForTimeout(1000);
-       return { url: page.url() };`,
-      25_000,
-    );
+    try {
+      await runBrowserScript(
+        resolvedProfileId,
+        pageIndex,
+        `try {
+           await page.goto(${JSON.stringify(DOUDIAN_SEARCH_URL + "?clueChannel=bu_all")}, { waitUntil: 'commit', timeout: 20000 });
+         } catch (e) {
+           if (!String(e?.message || e).includes('ERR_ABORTED') || !page.url().includes('fxg.jinritemai.com')) throw e;
+         }
+         await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => null);
+         await page.waitForTimeout(1000);
+         return { url: page.url() };`,
+        25_000,
+      );
+    } catch (navErr) {
+      if (allowAutoRecover && isBrowserHangOrDisconnectError(navErr)) {
+        return ensureDoudianPageIndex(resolvedProfileId, true, false);
+      }
+      throw navErr;
+    }
   }
 
   return { pageIndex, profileId: resolvedProfileId };
+}
+
+/**
+ * 浏览器假死/硬超时/断开时的全自动自愈：关闭异常窗口 → 重新拉起并聚焦 → 回到抖店商机页
+ */
+export async function recoverDoudianBrowser(profileId?: string): Promise<{
+  pageIndex: number;
+  profileId?: string;
+}> {
+  return ensureDoudianPageIndex(profileId, true, false);
 }
 
 /**
@@ -905,13 +983,17 @@ export async function executeDoudianAssociateItems(params: {
           return { success: false, message: '商机搜索页未找到商机卡片：' + target.clueName };
         }
 
+        await page.evaluate(() => {
+          const badge = document.getElementById('__yishe_browser_automation_profile_badge');
+          if (badge) badge.style.pointerEvents = 'none';
+        }).catch(() => {});
         await page.mouse.click(cardRect.x + cardRect.w / 2, cardRect.y + Math.min(80, cardRect.h / 3));
         const assocBtn = page.locator('.aurora-drawer-content-wrapper button').filter({ hasText: '关联商品' }).first();
         const assocVisible = await assocBtn.waitFor({ state: 'visible', timeout: 8000 }).then(() => true).catch(() => false);
         if (!assocVisible) {
           return { success: false, message: '商机详情抽屉中未找到「关联商品」按钮' };
         }
-        await assocBtn.click();
+        await assocBtn.click({ force: true });
 
         const drawer = page.locator('.aurora-drawer-content-wrapper').last();
         const searchInput = drawer.locator('input[placeholder*="商品名称"]').first();
@@ -1042,7 +1124,11 @@ export async function executeDoudianAssociateItems(params: {
         if (await submitBtn.count() === 0) {
           submitBtn = drawer.locator('button').filter({ hasText: /确定|确认|保存/ }).last();
         }
-        await submitBtn.click();
+        await page.evaluate(() => {
+          const badge = document.getElementById('__yishe_browser_automation_profile_badge');
+          if (badge) badge.style.pointerEvents = 'none';
+        }).catch(() => {});
+        await submitBtn.click({ force: true });
         await page.waitForTimeout(2500);
 
         const afterSubmit = await page.evaluate(() => {

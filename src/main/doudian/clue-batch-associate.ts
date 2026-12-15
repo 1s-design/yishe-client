@@ -14,6 +14,7 @@ import {
   COMMON_CATEGORY_NOUNS,
   hasSpecConflict,
   inferHardRequiredWords,
+  parseChineseRangeValue,
   sanitizeClueRequiredWords,
   isClueBlacklisted,
   readDoudianClueBlacklist,
@@ -26,10 +27,28 @@ import {
 const DOUDIAN_SEARCH_URL = "https://fxg.jinritemai.com/ffa/bu/NewBusinessCenter/search";
 
 /** 明显依赖主图实物配件/结构的高驳回风险词（如无盖杯关联带盖会被判相关性低） */
-const RISKY_PHYSICAL_PART_REGEX = /(带盖|礼盒|吸管|保温|玻璃|不锈钢|护腕|无线|充电|发光|rgb|定制照片|来图定制)/i;
+const RISKY_PHYSICAL_PART_REGEX = /(带盖|礼盒|吸管|保温|玻璃|不锈钢|护腕|无线|充电|发光|rgb|定制照片|来图定制|电表箱|电箱|配电箱|遮挡箱|弱电箱|表箱|开关贴|中堂)/i;
 
-/** 无关外设型号/品牌噪点词（未标 brand_id 的电竞外设型号，普通印花商品关联必被判相关性低） */
-const HARDWARE_MODEL_NOISE_REGEX = /(灼岩|相位|赴极|游刃葵|剑匠零|艾斯卡诺|白泽|雷蛇|罗技|赛睿|卓威|冰豹|樱桃|美商海盗船)/i;
+/** 强实物结构冲突词（如普通挂画关联电表箱/电箱遮挡画、布垫关联玻璃垫，实测 90%+ 必驳，宽松模式也拦截） */
+const STRUCTURAL_MISMATCH_REGEX = /(电表箱|电箱|配电箱|遮挡箱|弱电箱|表箱|开关贴|中堂|玻璃|保温|带盖|吸管|充电|无线|发光|rgb)/i;
+
+/** 强具体图案/IP题材词：若商机含这类具体主体，只有本店真实在售该题材且抽屉精准按该题材搜商品时才放行，严禁用通用大词把海贼王/宝可梦硬挂到蜡笔小新/世界地图 */
+const SPECIFIC_MOTIF_OR_IP_REGEX = /(世界地图|地图|最后[的]?晚餐|葫芦|福禄|招财树|摇钱树|九鱼图|百福图|八骏图|聚宝盆|发财树|关公|财神|观音|佛像|蜡笔小新|库洛米|玉桂狗|美乐蒂|帕恰狗|三丽鸥|哆啦A梦|史努比|海绵宝宝|派大星|吉伊卡哇|卡皮巴拉|黄油小熊|线条小狗|迪士尼|米奇|草莓熊|玲娜贝儿|奥特曼|喜羊羊|熊出没|哪吒|黑神话|悟空|原神|崩坏|星穹铁道|明日方舟|碧蓝航线|火影|海贼王|龙珠|鬼灭|咒术回战|进击的巨人|柯南|宝可梦|皮卡丘|初音|间谍过家家|电锯人|排球少年|灌篮高手|死神)/i;
+
+/** 无关外设型号/品牌噪点词（未标 brand_id 的电竞外设型号或达人定制品牌，普通印花商品关联必被判相关性低） */
+const HARDWARE_MODEL_NOISE_REGEX = /(灼岩|相位|赴极|游刃葵|剑匠零|剑匠|艾斯卡诺|白泽|炽鼠|承影|皓风琦|流星|我不是垫神|垫神|^零(?=鼠标垫)|雷蛇|罗技|赛睿|卓威|冰豹|樱桃|美商海盗船|cvj|薇薇安|大黄蜂|长安深蓝|植物大战僵尸|无畏契约|瓦罗兰特|守望先锋|三角洲|暗区突围|蛋仔派对|第五人格|王者荣耀|和平精英|英雄联盟|金铲铲)/i;
+
+/** 强冲突异类物理大类词：抖店机审对跨物理大类（如鼠标垫→蓝牙耳机/磁轴键盘/显卡支架/汽车头枕/充电器/狗衣服/头套/上衣/唇釉/拖鞋/睡衣/牛仔裤/太阳镜/猫砂/工学椅/音响/唱片机/滑雪面罩/发饰/抱枕/公仔）95%+ 必驳「类目不匹配」；仅当本店实际在售对应品类时放行 */
+const HARD_CONFLICT_PHYSICAL_PRODUCT_REGEX = /(耳机|蓝牙|显卡|支架|磁轴|机械键盘|电竞键盘|游戏键盘|键盘(?!垫)|充电器|数据线|头枕|尾标|车贴|汽车|狗衣服|猫衣服|宠物|升降桌|电竞桌|电竞椅|人体工学椅|工学椅|显示器|音箱|音响|麦克风|唱片机|鼠标(?!垫)|手机壳|u型枕|魔法棒|卡牌|珍藏卡|t恤|卫衣|鞋子|袜子|购物袋|帆布袋|头套|上衣|唇釉|唇彩|口红|帽子|棉拖鞋|拖鞋|护腕|挂件|钥匙扣|包包|背包|斜挎包|睡衣|牛仔裤|半身裙|夹克|眼镜|太阳镜|猫砂|猫粮|狗粮|猫玩具|滑雪面罩|发簪|发饰|抱枕|公仔|玻璃杯|玻璃马克杯)/i;
+
+/** 强冲突一级大类：只要本店本身不在售该一级类目，直接拦截，杜绝泛主题词（如搞怪/复古/猫咪）抓出睡衣、牛仔裤、猫砂、眼镜、电竞椅、音响、滑雪面罩、发饰等 100% 驳回异类商机 */
+const CONFLICT_FIRST_CATEGORIES = new Set([
+  "服装", "服饰内衣", "女装", "男装", "内衣裤袜", "鞋靴", "箱包皮具",
+  "美妆", "个护家清", "宠物生活", "食品饮料", "生鲜", "母婴",
+  "医药健康", "滋补保健", "汽车用品", "钟表眼镜", "珠宝文玩",
+  "家电", "电器", "手机通讯", "大家电", "家具", "鲜花绿植", "农资园艺",
+  "酒类", "图书教育", "运动户外", "户外装备", "时尚饰品", "乐器",
+]);
 
 /** 强单一颜色限定词（按主题搜出的 POD 商品颜色各异，容易被判相关性低） */
 const COLOR_LOCK_REGEX = /(土黄|金色|银色|红色|绿色|蓝色|黄色|粉色|紫色|黑色|白色|灰色|棕色|米色|咖色|橘色|橙色|青色|酒红|藏青|墨绿|浅蓝|深蓝|奶白|杏色|卡其)/;
@@ -195,6 +214,9 @@ export interface DiscoveredSafeClue {
   requiredWords: string[];
   profitNames: string[];
   categoryPath: string;
+  searchCount?: number;
+  searchHeatRange?: string;
+  gmvGrowthRange?: string;
   reason: string;
 }
 
@@ -459,6 +481,17 @@ export async function executeDoudianClueBatchAssociate(params: {
     }
   }
 
+  // 提取商机对应的目标产品族（仅当商机明确指向具体物理品类时约束抽屉选品，泛周边/桌搭/礼物商机允许跨产品关联）
+  const detectProductFamily = (text: string): string => {
+    if (/(鼠标垫|桌垫|键盘垫|电脑垫)/.test(text)) return "mousepad";
+    if (/(挂画|装饰画|墙画|晶瓷画|油画框)/.test(text)) return "poster";
+    if (/(马克杯|陶瓷杯|咖啡杯|水杯|保温杯)/.test(text)) return "mug";
+    if (/(地垫|门垫|脚垫|防滑垫|地毯)/.test(text)) return "mat";
+    if (/(毛毯|盖毯|沙发毯|午睡毯|法兰绒毯)/.test(text)) return "blanket";
+    return "";
+  };
+  const targetClueFamily = detectProductFamily(clueName);
+
   const openAndSelectScript = `
     const target = ${JSON.stringify({
       clueName,
@@ -469,6 +502,7 @@ export async function executeDoudianClueBatchAssociate(params: {
       requiredStyleRules,
       requiredWords,
       hardRequiredWords: hardWordsInfo.hard,
+      targetClueFamily,
     })};
 
     const searchBase = ${JSON.stringify(DOUDIAN_SEARCH_URL)};
@@ -514,13 +548,18 @@ export async function executeDoudianClueBatchAssociate(params: {
       return { ok: false, message: '商机搜索页未找到商机卡片：' + target.clueName };
     }
 
+    // 防止客户端注入的环境浮标（#__yishe_browser_automation_profile_badge）遮挡抽屉右下角按钮拦截点击
+    await page.evaluate(() => {
+      const badge = document.getElementById('__yishe_browser_automation_profile_badge');
+      if (badge) badge.style.pointerEvents = 'none';
+    }).catch(() => {});
     await page.mouse.click(cardRect.x + cardRect.w / 2, cardRect.y + Math.min(80, cardRect.h / 3));
     const assocBtn = page.locator('.aurora-drawer-content-wrapper button').filter({ hasText: '关联商品' }).first();
     const assocVisible = await assocBtn.waitFor({ state: 'visible', timeout: 8000 }).then(() => true).catch(() => false);
     if (!assocVisible) {
       return { ok: false, message: '商机详情抽屉中未找到「关联商品」按钮' };
     }
-    await assocBtn.click();
+    await assocBtn.click({ force: true });
 
     const drawer = page.locator('.aurora-drawer-content-wrapper').last();
     const searchInput = drawer.locator('input[placeholder*="商品名称"]').first();
@@ -550,11 +589,19 @@ export async function executeDoudianClueBatchAssociate(params: {
       }
     }
 
-    const scanRes = await page.evaluate(({ submittedList, styleRules, searchKw }) => {
+    const scanRes = await page.evaluate(({ submittedList, styleRules, searchKw, clueFamily }) => {
       const skipSet = new Set(submittedList || []);
       const rules = Array.isArray(styleRules) ? styleRules : [];
       const kw = String(searchKw || '').trim();
       const isGenericCatKw = /^(鼠标垫|地垫|门垫|脚垫|马克杯|咖啡杯|杯子|防滑垫)$/.test(kw);
+      const familyReMap = {
+        mousepad: /(鼠标垫|桌垫|键盘垫|电脑垫)/,
+        poster: /(挂画|装饰画|墙画|晶瓷画|油画)/,
+        mug: /(马克杯|陶瓷杯|咖啡杯|水杯|茶杯)/,
+        mat: /(地垫|门垫|脚垫|防滑垫|地毯)/,
+        blanket: /(毛毯|盖毯|沙发毯|午睡毯|法兰绒)/,
+      };
+      const familyRe = clueFamily ? familyReMap[clueFamily] : null;
       const d = Array.from(document.querySelectorAll('.aurora-drawer-content-wrapper')).pop();
       if (!d) return { totalVisibleRows: 0, candidates: [] };
       const trs = Array.from(d.querySelectorAll('tbody tr')).filter((tr) => tr.querySelector('input[type="checkbox"]'));
@@ -566,6 +613,9 @@ export async function executeDoudianClueBatchAssociate(params: {
         if (wrapper && String(wrapper.className || '').includes('disabled')) return;
         const txt = (tr.innerText || '').trim();
         if (/已关联|已报名|已提报|暂不支持|不可关联/.test(txt)) return;
+        // 商机明确指定了具体物理品类时（如鼠标垫/装饰画/马克杯），抽屉里只选同族商品，杜绝跨大类被判「类目不匹配」；
+        // 泛周边/桌搭/礼物类商机（clueFamily 为空）允许跨产品关联
+        if (familyRe && !familyRe.test(txt)) return;
         if (kw.length >= 2 && !isGenericCatKw && !txt.includes(kw)) return;
         for (const rule of rules) {
           if (Array.isArray(rule.conflictAny) && rule.conflictAny.some((w) => txt.includes(w))) return;
@@ -577,7 +627,7 @@ export async function executeDoudianClueBatchAssociate(params: {
         candidates.push({ rowIndex: idx, productId });
       });
       return { totalVisibleRows: trs.length, candidates };
-    }, { submittedList: target.submittedProdIds, styleRules: target.requiredStyleRules, searchKw: target.productSearchKeyword });
+    }, { submittedList: target.submittedProdIds, styleRules: target.requiredStyleRules, searchKw: target.productSearchKeyword, clueFamily: target.targetClueFamily });
 
     if (!scanRes.candidates || scanRes.candidates.length === 0) {
       const cancelBtn = drawer.locator('button').filter({ hasText: '取消' }).first();
@@ -671,7 +721,7 @@ export async function executeDoudianClueBatchAssociate(params: {
   try {
     stepA = await runBrowserScript(activeProfileId, activePageIndex, openAndSelectScript, 50_000);
   } catch (err: any) {
-    if (/Target page, context or browser has been closed/i.test(String(err?.message || err))) {
+    if (/Target page, context or browser has been closed|Target crashed|Page crashed/i.test(String(err?.message || err))) {
       const fresh = await ensureDoudianPageIndex(params.profileId, true);
       activePageIndex = fresh.pageIndex;
       activeProfileId = fresh.profileId;
@@ -965,7 +1015,11 @@ export async function executeDoudianClueBatchAssociate(params: {
       };
     }
 
-    await submitBtn.click();
+    await page.evaluate(() => {
+      const badge = document.getElementById('__yishe_browser_automation_profile_badge');
+      if (badge) badge.style.pointerEvents = 'none';
+    }).catch(() => {});
+    await submitBtn.click({ force: true });
     await page.waitForTimeout(1500);
 
     const toasts = await page.evaluate(() => {
@@ -1111,8 +1165,16 @@ export async function discoverSafeCluePool(params: {
   }
 
   const storeNouns = Array.from(
-    new Set(storeProfile.storeCategories.slice(0, 4).map((c) => c.searchNoun).filter(Boolean)),
+    new Set(storeProfile.storeCategories.slice(0, 5).map((c) => c.searchNoun).filter(Boolean)),
   );
+  // 常见同类目同义检索词（如鼠标垫↔桌垫、装饰画↔挂画），仅限同物理类目
+  const SAME_CAT_SYNONYMS: Record<string, string[]> = {
+    鼠标垫: ["桌垫"],
+    装饰画: ["挂画"],
+    挂画: ["装饰画"],
+    地垫: ["门垫"],
+    毛毯: ["盖毯"],
+  };
   const queryTasks: Array<{ query: string; productSearchKeyword: string }> = [];
   const seenQ = new Set<string>();
   const pushQuery = (q: string, psk: string) => {
@@ -1122,14 +1184,28 @@ export async function discoverSafeCluePool(params: {
     queryTasks.push({ query: clean, productSearchKeyword: psk });
   };
 
-  // 每个卖点词既搜「纯主题词」也搜「主题词+本店品类词」：
-  // 纯词命中商机最多，带品类词的命中更贴题，两者叠加能把商机池铺满。
-  for (const theme of keywords) {
-    pushQuery(theme, theme);
-    if (storeNouns.length > 0 && !storeNouns.some((n) => theme.includes(n))) {
-      for (const noun of storeNouns.slice(0, 3)) {
-        pushQuery(`${theme}${noun}`, theme);
+  // 严格同类目搜索策略：抖店机审严格限制类目匹配，因此所有搜索词均必须锚定本店真实品类词！
+  // 1. 先搜本店主力品类词及同义词（如「装饰画」「挂画」「鼠标垫」「桌垫」「马克杯」），直接抓取同类目搜索量最高的大词；
+  // 2. 再搜「主题卖点词 + 本店主力品类词」（如「电竞鼠标垫」「动漫装饰画」），不再裸搜无品类的泛词。
+  for (const noun of storeNouns) {
+    pushQuery(noun, noun);
+    for (const syn of SAME_CAT_SYNONYMS[noun] || []) {
+      pushQuery(syn, noun);
+    }
+  }
+  if (storeNouns.length > 0) {
+    for (const theme of keywords) {
+      if (storeNouns.some((n) => theme.includes(n))) {
+        pushQuery(theme, theme);
+      } else {
+        for (const noun of storeNouns.slice(0, 3)) {
+          pushQuery(`${theme}${noun}`, noun);
+        }
       }
+    }
+  } else {
+    for (const theme of keywords) {
+      pushQuery(theme, theme);
     }
   }
 
@@ -1147,6 +1223,10 @@ export async function discoverSafeCluePool(params: {
       pageIndex,
       `const queries = ${JSON.stringify(activeQueries.map((q) => q.query))};
        const profitIds = ${JSON.stringify(profitList)};
+       if (!page.url().includes('fxg.jinritemai.com')) {
+         await page.goto(${JSON.stringify(DOUDIAN_SEARCH_URL + "?clueChannel=bu_all")}, { waitUntil: 'domcontentloaded', timeout: 25000 }).catch(() => {});
+         await page.waitForTimeout(1200);
+       }
        return await page.evaluate(async ({ queries, profitIds }) => {
          const out = {};
          for (let i = 0; i < queries.length; i += 4) {
@@ -1197,8 +1277,9 @@ export async function discoverSafeCluePool(params: {
                    }
                    return 0;
                  };
-                 let searchHeatRange = pickStr(['search_pv_cnt_range', 'demand_heat_range', 'search_cnt_range', 'search_heat_range', 'search_pv_cnt', 'search_heat']);
-                 let searchCount = pickNum(['search_pv_cnt', 'search_cnt', 'search_count', 'search_pv', 'search_heat']);
+                 let searchPvCntRange = pickStr(['search_pv_cnt_range', 'search_cnt_range', 'search_count_range']);
+                 let searchCount = pickNum(['search_pv_cnt', 'search_cnt', 'search_count', 'search_pv']);
+                 let searchHeatRange = pickStr(['demand_heat_range', 'search_heat_range']) || searchPvCntRange;
                  let gmvGrowthRate = pickNum(['pay_amount_ind_30d_rate', 'pay_amount_growth_rate', 'gmv_growth_rate', 'pay_gmv_growth_rate', 'growth_rate']);
                  let gmvGrowthRange = gmvGrowthRate !== 0
                    ? ((gmvGrowthRate > 0 ? '+' : '') + (Math.round(gmvGrowthRate * 1000) / 10) + '%')
@@ -1210,7 +1291,8 @@ export async function discoverSafeCluePool(params: {
                      const label = String(item?.name || item?.label || item?.indicator_name || item?.title || '');
                      const val = String(item?.value ?? item?.val ?? item?.range ?? item?.display_value ?? item?.text ?? '').trim();
                      if (!label || !val) continue;
-                     if (!searchHeatRange && /搜索次数|搜索量|搜索热度|需求热度/.test(label)) searchHeatRange = val;
+                     if (!searchPvCntRange && /搜索次数|搜索量/.test(label)) searchPvCntRange = val;
+                     if (!searchHeatRange && /搜索热度|需求热度/.test(label)) searchHeatRange = val;
                      if (!gmvGrowthRange && /成交增速|交易增速|GMV增速|销量增速|销售额增速|增速/.test(label)) gmvGrowthRange = val;
                    }
                  }
@@ -1219,7 +1301,8 @@ export async function discoverSafeCluePool(params: {
                    const sv = String(v).trim();
                    if (!sv) continue;
                    const lk = k.toLowerCase();
-                   if (!searchHeatRange && /(search|query|demand)/.test(lk) && /(cnt|count|num|pv|uv|heat|range)/.test(lk)) searchHeatRange = sv;
+                   if (!searchPvCntRange && /(search|query)/.test(lk) && /(pv|cnt|count|num)/.test(lk) && !/heat/.test(lk)) searchPvCntRange = sv;
+                   if (!searchHeatRange && /(search|query|demand)/.test(lk) && /(heat|range)/.test(lk)) searchHeatRange = sv;
                    if (!gmvGrowthRange && /(pay|gmv|deal|trade|sale|order)/.test(lk) && /(growth|rate|ratio|yoy|mom|incr)/.test(lk)) gmvGrowthRange = sv;
                  }
                  return {
@@ -1231,6 +1314,7 @@ export async function discoverSafeCluePool(params: {
                    thirdCid: Number(d.third_cid || 0),
                    categoryPathArr: Array.isArray(d.category_path) ? d.category_path.map(String) : [],
                    categoryPath: Array.isArray(d.category_path) ? d.category_path.map(String).join('>') : '',
+                   searchPvCntRange,
                    searchHeatRange,
                    searchCount,
                    gmvGrowthRange,
@@ -1280,24 +1364,25 @@ export async function discoverSafeCluePool(params: {
     mergeExtra((await fetchWithProfits([])) || {});
   }
 
+  const allowedFirstCats = new Set(storeProfile.storeCategories.map((c) => c.firstCat).filter(Boolean));
   const allowedCidSet = new Set(storeProfile.allowedCategoryIds);
-  const allowedSecondSet = new Set(storeProfile.allowedSecondCats);
   const allowedLeafWords = storeProfile.allowedLeafWords;
 
-  const isStoreCategoryMatched = (raw: any): boolean => {
-    if (allowedCidSet.size === 0) return true;
+  // 严格同类目匹配：只认本店真实叶子类目 ID（thirdCid）或叶子品类词，
+  // 不再放宽到二级类目（避免「电脑外设及配件」下的键盘/耳机混入鼠标垫店铺）。
+  const isStrictSameCategory = (raw: any): boolean => {
+    if (allowedCidSet.size === 0 && allowedLeafWords.length === 0) return true;
     if (raw.thirdCid && allowedCidSet.has(Number(raw.thirdCid))) return true;
     const arr: string[] = Array.isArray(raw.categoryPathArr) ? raw.categoryPathArr : [];
-    if (arr[1] && allowedSecondSet.has(arr[1])) return true;
-    const joined = String(raw.categoryPath || "");
-    if (allowedLeafWords.some((w) => w && joined.includes(w))) return true;
+    const leafPart = String(arr[arr.length - 1] || raw.categoryPath || "");
+    if (allowedLeafWords.some((w) => w && leafPart.includes(w))) return true;
     return false;
   };
 
   const blacklist = readDoudianClueBlacklist(profileId);
   let totalRawFetched = 0;
   const seenClue = new Set<number>();
-  const filtered: Array<{
+  let filtered: Array<{
     clueId: number;
     clueName: string;
     productSearchKeyword: string;
@@ -1315,15 +1400,35 @@ export async function discoverSafeCluePool(params: {
     totalRawFetched += list.length;
     for (const raw of list) {
       if (seenClue.has(raw.clueId)) continue;
-      if (!isStoreCategoryMatched(raw)) continue;
+      // 严格同类目风控：抖店机审不允许类目不匹配，必须命中本店真实叶子类目，且无异类物理词/冲突一级类目
+      const firstCat = String(
+        (Array.isArray(raw.categoryPathArr) ? raw.categoryPathArr[0] : "") ||
+          String(raw.categoryPath || "").split(">")[0] ||
+          "",
+      ).trim();
+      if (firstCat && CONFLICT_FIRST_CATEGORIES.has(firstCat) && !allowedFirstCats.has(firstCat)) continue;
+      if (!isStrictSameCategory(raw)) continue;
+      if (HARD_CONFLICT_PHYSICAL_PRODUCT_REGEX.test(String(raw.name || ""))) continue;
       const rawBrand = String(raw.brandName || raw.brandNameEn || "").trim();
       const isNoBrand = Number(raw.brandId) === 596120136 || rawBrand === "无品牌";
       const isBrand = !isNoBrand && (Number(raw.brandId) > 0 || rawBrand.length > 0);
       if (!includeBrand && isBrand) continue;
       if (isClueBlacklisted({ clueId: raw.clueId, name: raw.name }, blacklist)) continue;
-      // 必驳硬坑：规格词直接冲突、外设型号噪点词 —— 这类挂上去 100% 被判相关性低，纯浪费商品，任何时候都挡。
+      // 必驳硬坑：规格词冲突、强结构冲突（如电表箱/玻璃/保温）、外设型号/冷门品牌噪点词 —— 任何时候都挡。
       if (hasSpecConflict("", [raw.name])) continue;
+      if (STRUCTURAL_MISMATCH_REGEX.test(raw.name) && !STRUCTURAL_MISMATCH_REGEX.test(task.productSearchKeyword)) continue;
       if (HARDWARE_MODEL_NOISE_REGEX.test(raw.name) && !HARDWARE_MODEL_NOISE_REGEX.test(task.productSearchKeyword)) continue;
+      // 具体题材/IP 门禁：若商机含特定IP或具象图案（如蜡笔小新/世界地图/葫芦/最后晚餐），
+      // 本店未命中该题材时直接跳过；命中时强制用该题材词在抽屉搜商品，杜绝跨题材错配（如海贼王挂蜡笔小新）。
+      const motifMatch = String(raw.name || "").match(SPECIFIC_MOTIF_OR_IP_REGEX);
+      let forcedMotifSearchKw = "";
+      if (motifMatch) {
+        const motif = motifMatch[1];
+        const storeHasMotif = storeProfile.themes.some((t) => t.keyword.includes(motif) || motif.includes(t.keyword)) ||
+          keywords.some((k) => k.includes(motif) || motif.includes(k));
+        if (!storeHasMotif) continue;
+        forcedMotifSearchKw = motif;
+      }
       // 以下三条只是「通过率优化」，宽松模式下不再拦截，商机全收先把量跑起来。
       if (!relaxed) {
         if (RISKY_PHYSICAL_PART_REGEX.test(raw.name)) continue;
@@ -1332,7 +1437,8 @@ export async function discoverSafeCluePool(params: {
       }
 
       const matchedStyle = SPECIFIC_STYLE_GROUPS.find((g) => raw.name.includes(g.tag));
-      const refinedSearchKw = matchedStyle ? matchedStyle.searchWord : task.productSearchKeyword;
+      const refinedSearchKw = forcedMotifSearchKw || (matchedStyle ? matchedStyle.searchWord : task.productSearchKeyword);
+      const exactSearchCnt = Number(raw.searchCount || 0) || parseChineseRangeValue(raw.searchPvCntRange || "");
 
       seenClue.add(raw.clueId);
       filtered.push({
@@ -1341,13 +1447,25 @@ export async function discoverSafeCluePool(params: {
         productSearchKeyword: refinedSearchKw,
         profitNames: raw.profitNames || [],
         categoryPath: raw.categoryPath || "",
-        searchHeatRange: raw.searchHeatRange || "",
-        searchCount: raw.searchCount || 0,
+        searchHeatRange: raw.searchPvCntRange || raw.searchHeatRange || "",
+        searchCount: exactSearchCnt,
         gmvGrowthRange: raw.gmvGrowthRange || "",
         gmvGrowthRate: raw.gmvGrowthRate || 0,
         payAmountRange: raw.payAmountRange || "",
       });
     }
+  }
+
+  // 同名商机去重（抖店偶发不同 clueId 同名商机，保留搜索次数更高的那个）
+  {
+    const bestByName = new Map<string, (typeof filtered)[number]>();
+    for (const item of filtered) {
+      const prev = bestByName.get(item.clueName);
+      if (!prev || (item.searchCount || 0) > (prev.searchCount || 0)) {
+        bestByName.set(item.clueName, item);
+      }
+    }
+    filtered = Array.from(bestByName.values());
   }
 
   if (filtered.length === 0) {
@@ -1360,8 +1478,25 @@ export async function discoverSafeCluePool(params: {
     };
   }
 
-  // 优先按「搜索次数 + 成交增速」综合分降序，再按扶持权益数降序，把高流量高增长商机排到最前面
+  // 高搜索次数分层门槛：优先只保留搜索次数特别高的商机（>=1000 -> >=500 -> >=300 -> >0），淘汰冷门长尾词
+  const tier1000 = filtered.filter((c) => (c.searchCount || 0) >= 1000);
+  const tier500 = filtered.filter((c) => (c.searchCount || 0) >= 500);
+  const tier300 = filtered.filter((c) => (c.searchCount || 0) >= 300);
+  const tierPos = filtered.filter((c) => (c.searchCount || 0) > 0);
+  if (tier1000.length >= 15) {
+    filtered = tier1000;
+  } else if (tier500.length >= 10) {
+    filtered = tier500;
+  } else if (tier300.length >= 8) {
+    filtered = tier300;
+  } else if (tierPos.length > 0) {
+    filtered = tierPos;
+  }
+
+  // 优先按真实搜索次数（searchCount）降序，再按综合分与扶持权益数降序，把高搜索量商机排到最前面
   filtered.sort((a, b) => {
+    const scDiff = (b.searchCount || 0) - (a.searchCount || 0);
+    if (scDiff !== 0) return scDiff;
     const diff = calcOpportunityMetricsScore(b) - calcOpportunityMetricsScore(a);
     if (diff !== 0) return diff;
     return (b.profitNames?.length || 0) - (a.profitNames?.length || 0);
@@ -1444,14 +1579,13 @@ export async function discoverSafeCluePool(params: {
   const aiPicked = new Map<number, string>();
 
   if (aiMode !== "off" && withWords.length > 0) {
-    const systemPrompt = `你是抖店 POD（按需印花定制）商机审核风控专家。请从候选商机列表中，标出**最匹配对应卖点词（productSearchKeyword）、最容易通过抖店机审**的优质商机词，并按优劣排序。
+    const systemPrompt = `你是抖店 POD（按需印花定制）商机运营与风控专家。请从候选商机列表中，标出**严格同类目且搜索次数高**的优质商机词，并按优劣排序。
 筛选规则：
-1. 淘汰**与卖点词无关的外设硬件品牌/冷门型号名**（如「灼岩」「相位」「赴极」「游刃葵」「剑匠零」「艾斯卡诺」「白泽」「罗技」「雷蛇」等），普通印花商品挂这类硬件型号商机必被判相关性低。
-2. 淘汰与普通印花商品冲突的强实物结构/材质词（如「带盖」「保温」「双层」「玻璃」「真皮」「充电」「发光」等），以及明显与店铺 POD 品类（鼠标垫/马克杯/地垫/家居文创）无关的类目商机。
+1. **严格同类目匹配**：抖店机审会直接驳回类目不匹配的关联，必须坚决淘汰任何与本店在售品类（如鼠标垫/桌垫、装饰画/挂画、马克杯、地垫、毛毯）不符的异类商机。
+2. 淘汰**与卖点词无关的外设硬件品牌/冷门型号名**（如「灼岩」「相位」「赴极」「游刃葵」「剑匠零」「剑匠」「艾斯卡诺」「白泽」「罗技」「雷蛇」等）以及强冲突材质/功能词（如「充电」「真皮」「保温」「玻璃杯」「带勺子」等）。
 3. 带**强单一颜色限定**的商机词优先级降低（除非 productSearchKeyword 本身是颜色词），但不必全部剔除。
-4. **重点保留与 productSearchKeyword 精准对应的动漫/IP/具体印花题材商机**！例如卖点词是「猫和老鼠」就保留「猫和老鼠鼠标垫/地垫/杯子」，卖点词是「进击的巨人」「海贼王」「灌篮高手」「咒术回战」「库洛米」「中国龙」「国潮水墨」「浮世绘」同理——因为弹窗会直接搜该具体题材词、只勾选同题材商品，图词 100% 吻合极易秒过审！
-5. 每个 productSearchKeyword 尽量多保留（上限 ${maxPerCat} 个），扶持权益多的优先。**只剔除明确有害的，不要因为「不够完美」就丢弃**。
-6. 只返回严格 JSON：{"picks":[{"clueId":123,"reason":"15字内说明匹配度与过审优势"}]}`;
+4. 每个 productSearchKeyword 尽量多保留（上限 ${maxPerCat} 个），**必须优先选择搜索次数（searchPvCnt）特别高、扶持权益多、成交增速（gmvGrowthRange）高的同类目高流量商机**。
+5. 只返回严格 JSON：{"picks":[{"clueId":123,"reason":"15字内说明匹配度与优势"}]}`;
 
     const aiRes = await callClientAiJson(
       systemPrompt,
@@ -1463,6 +1597,9 @@ export async function discoverSafeCluePool(params: {
           requiredWords: c.requiredWords,
           profitNames: c.profitNames,
           categoryPath: c.categoryPath,
+          searchPvCnt: c.searchCount || 0,
+          searchHeatRange: c.searchHeatRange || "",
+          gmvGrowthRange: c.gmvGrowthRange || "",
         })),
       ),
       25_000,
@@ -1480,9 +1617,7 @@ export async function discoverSafeCluePool(params: {
   }
 
   {
-    // AI 优选在前、规则候选兜底补齐；同一卖点词最多 maxPerCat 个。
-    // 这样 AI 保守时池子也不会缩水（用户口径：先把量跑起来，不纠结单个商机通过率）。
-    // AI 优选在前；同档内按台账实测通过率降序（无实测数据的排中间，保证新商机仍能被探索）
+    // AI 优选在前、规则候选兜底补齐；同档内优先按搜索次数（searchCount）降序，再按实测通过率降序
     const auditScore = (clueId: number): number => {
       const st = clueAudit.get(clueId);
       return st && st.decided >= 3 ? st.ratio : 0.5;
@@ -1491,6 +1626,8 @@ export async function discoverSafeCluePool(params: {
       const pa = aiPicked.has(a.clueId) ? 0 : 1;
       const pb = aiPicked.has(b.clueId) ? 0 : 1;
       if (pa !== pb) return pa - pb;
+      const scDiff = (b.searchCount || 0) - (a.searchCount || 0);
+      if (scDiff !== 0) return scDiff;
       return auditScore(b.clueId) - auditScore(a.clueId);
     });
     const countByKw = new Map<string, number>();
