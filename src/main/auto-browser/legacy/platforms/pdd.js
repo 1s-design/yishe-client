@@ -824,6 +824,57 @@ function getPddImageSearchNames(filePath) {
   return Array.from(new Set([nameWithoutExt, fullName].filter(Boolean)));
 }
 
+function splitPddIndexSegments(normalized) {
+  if (!normalized) return [];
+  const segments = [];
+  let current = "";
+  let depth = 0;
+
+  for (let i = 0; i < normalized.length; i += 1) {
+    const ch = normalized[i];
+    if (ch === "(") {
+      depth += 1;
+      current += ch;
+    } else if (ch === ")") {
+      depth -= 1;
+      if (depth < 0) return [];
+      current += ch;
+    } else if (ch === "," && depth === 0) {
+      if (current) segments.push(current);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+
+  if (depth !== 0) return [];
+  if (current) segments.push(current);
+  return segments;
+}
+
+function expandPddIndexPool(poolRaw) {
+  const pool = [];
+  for (const token of String(poolRaw || "").split(",")) {
+    if (!token) continue;
+    if (/^\d+$/.test(token)) {
+      const value = Number.parseInt(token, 10);
+      if (value > 0) pool.push(value);
+      continue;
+    }
+    const rangeMatch = token.match(/^(\d+)-(\d+)$/);
+    if (rangeMatch) {
+      const start = Number.parseInt(rangeMatch[1], 10);
+      const end = Number.parseInt(rangeMatch[2], 10);
+      if (start > 0 && end >= start && end - start <= 100) {
+        for (let idx = start; idx <= end; idx += 1) {
+          pool.push(idx);
+        }
+      }
+    }
+  }
+  return pool;
+}
+
 function parsePddImageIndexes(value) {
   if (Array.isArray(value)) {
     return value
@@ -831,10 +882,55 @@ function parsePddImageIndexes(value) {
       .filter((item) => Number.isInteger(item) && item > 0);
   }
 
-  return String(value || "")
-    .split(/[,，\s]+/)
-    .map((item) => Number.parseInt(item, 10))
-    .filter((item) => Number.isInteger(item) && item > 0);
+  const normalized = String(value || "")
+    .trim()
+    .replace(/，/g, ",")
+    .replace(/（/g, "(")
+    .replace(/）/g, ")")
+    .replace(/\s+/g, "");
+  if (!normalized) return [];
+
+  const indexes = [];
+  for (const segment of splitPddIndexSegments(normalized)) {
+    if (/^\d+$/.test(segment)) {
+      const index = Number.parseInt(segment, 10);
+      if (index > 0) indexes.push(index);
+      continue;
+    }
+
+    const rangeMatch = segment.match(/^(\d+)-(\d+)$/);
+    if (rangeMatch) {
+      const start = Number.parseInt(rangeMatch[1], 10);
+      const end = Number.parseInt(rangeMatch[2], 10);
+      if (start > 0 && end >= start && end - start <= 100) {
+        for (let idx = start; idx <= end; idx += 1) {
+          indexes.push(idx);
+        }
+      }
+      continue;
+    }
+
+    const randomMatch = segment.match(/^random\(([^()]+)\)$/i);
+    if (randomMatch) {
+      const pool = expandPddIndexPool(randomMatch[1]);
+      if (pool.length > 0) {
+        indexes.push(pool[Math.floor(Math.random() * pool.length)]);
+      }
+      continue;
+    }
+
+    const shuffleMatch = segment.match(/^shuffle\(([^()]+)\)$/i);
+    if (shuffleMatch) {
+      const uniquePool = Array.from(new Set(expandPddIndexPool(shuffleMatch[1])));
+      for (let i = uniquePool.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [uniquePool[i], uniquePool[j]] = [uniquePool[j], uniquePool[i]];
+      }
+      indexes.push(...uniquePool);
+    }
+  }
+
+  return indexes;
 }
 
 function resolvePddIndexedFilePaths(filePaths, rawIndexes, label) {
