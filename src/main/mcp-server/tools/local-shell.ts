@@ -792,6 +792,12 @@ export const localShellToolDefinitions = {
     name: 'local_exec',
     description:
       '在客户端本机白名单目录内同步执行 Shell 命令或脚本（默认超时 60 秒），返回 exitCode、stdout 和 stderr。适合短耗时命令、查询、脚本验证。',
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     zodShape: {
       command: z.string().min(1).describe('要执行的 Shell 命令或脚本调用'),
       cwd: z
@@ -814,6 +820,12 @@ export const localShellToolDefinitions = {
     name: 'local_job_start',
     description:
       '在客户端本机后台启动长耗时命令或脚本（如 Python 采集、批量处理），自动记录日志到 /tmp/yishe_jobs/<jobId>.log，返回 jobId、pid 和日志路径。',
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     zodShape: {
       command: z.string().min(1).describe('要在后台执行的 Shell 命令或脚本'),
       cwd: z
@@ -830,6 +842,12 @@ export const localShellToolDefinitions = {
   localJobList: {
     name: 'local_job_list',
     description: '列出客户端后台启动的本地任务状态（running/exited/stopped/failed）、PID、运行时长与退出码。',
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     zodShape: {
       status: z
         .enum(['all', 'running', 'exited', 'stopped', 'failed'])
@@ -846,6 +864,12 @@ export const localShellToolDefinitions = {
   localJobLog: {
     name: 'local_job_log',
     description: '读取指定后台任务（jobId）最近 N 行日志内容，支持查看任务实时输出和结束状态。',
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     zodShape: {
       jobId: z.string().min(1).describe('由 local_job_start 返回的 jobId'),
       lines: z
@@ -859,6 +883,12 @@ export const localShellToolDefinitions = {
   localJobStop: {
     name: 'local_job_stop',
     description: '终止指定后台任务（jobId）及其整个子进程树。默认先发 SIGTERM，超时自动升级 SIGKILL。',
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     zodShape: {
       jobId: z.string().min(1).describe('要停止的后台任务 jobId'),
       force: z.boolean().optional().describe('是否直接发送 SIGKILL 强制终止，默认 false'),

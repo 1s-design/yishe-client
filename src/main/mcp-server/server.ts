@@ -28,6 +28,21 @@ import {
   executeLocalJobLog,
   executeLocalJobStop,
 } from './tools/local-shell';
+import {
+  localBrowserToolDefinitions,
+  executeCdpTabs,
+  executeCdpInspect,
+  executeCdpScreenshot,
+  executeCdpAct,
+} from './tools/local-browser';
+import {
+  localMobileToolDefinitions,
+  executeMobileDevices,
+  executeMobilePair,
+  executeMobileInspect,
+  executeMobileScreenshot,
+  executeMobileAct,
+} from './tools/local-mobile';
 import { registerAllCapabilities } from '../capabilities';
 import { CapabilityRegistry } from '../capabilities/registry';
 import type { CapabilityCallContext } from '../capabilities/types';
@@ -250,10 +265,17 @@ export class McpServerManager {
       );
       safeShape = {};
     }
-    server.tool(
+    server.registerTool(
       definition.name,
-      definition.description,
-      safeShape as any,
+      {
+        description: definition.description,
+        inputSchema: safeShape as any,
+        annotations: {
+          readOnlyHint: Boolean(definition.readOnly),
+          destructiveHint: !definition.readOnly,
+          idempotentHint: Boolean(definition.readOnly),
+        },
+      },
       async (args) => definition.handler(args as Record<string, any>) as any,
     );
     this.toolRegistry.set(definition.name, {
@@ -367,6 +389,65 @@ export class McpServerManager {
         plannerEnabled: true,
         handler: async (args) => executeLocalJobStop(args as any) as any,
       });
+
+      // 注册通用多环境 CDP 浏览器自动化底层工具
+      const cdpHandlers: Record<string, (args: any) => Promise<any>> = {
+        cdp_tabs: executeCdpTabs,
+        cdp_inspect: executeCdpInspect,
+        cdp_screenshot: executeCdpScreenshot,
+        cdp_act: executeCdpAct,
+      };
+      for (const def of Object.values(localBrowserToolDefinitions)) {
+        const isReadOnly = Boolean(def.annotations?.readOnlyHint);
+        this.registerTool(server, {
+          name: def.name,
+          description: def.description,
+          zodShape: def.zodShape,
+          inputSchema: zodShapeToInputSchema(def.zodShape),
+          category: 'browser',
+          capability: {
+            key: 'cdp_browser',
+            label: '通用 CDP 浏览器控制',
+            description: '多环境 Chrome CDP 只读探测与批量动作执行器。',
+          },
+          readOnly: isReadOnly,
+          executionMode: isReadOnly ? 'read_only' : 'safe_write',
+          riskLevel: isReadOnly ? 'low' : 'medium',
+          confirmRequired: false,
+          plannerEnabled: true,
+          handler: async (args) => cdpHandlers[def.name](args as any),
+        });
+      }
+
+      // 注册通用 Android 真机 ADB 连接与操控底层工具
+      const mobileHandlers: Record<string, (args: any) => Promise<any>> = {
+        mobile_devices: executeMobileDevices,
+        mobile_pair: executeMobilePair,
+        mobile_inspect: executeMobileInspect,
+        mobile_screenshot: executeMobileScreenshot,
+        mobile_act: executeMobileAct,
+      };
+      for (const def of Object.values(localMobileToolDefinitions)) {
+        const isReadOnly = Boolean(def.annotations?.readOnlyHint);
+        this.registerTool(server, {
+          name: def.name,
+          description: def.description,
+          zodShape: def.zodShape,
+          inputSchema: zodShapeToInputSchema(def.zodShape),
+          category: 'mobile',
+          capability: {
+            key: 'mobile_adb',
+            label: '通用移动端真机控制',
+            description: 'Android 真机无线/USB 连接、屏幕探测与多步动作执行器。',
+          },
+          readOnly: isReadOnly,
+          executionMode: isReadOnly ? 'read_only' : 'safe_write',
+          riskLevel: isReadOnly ? 'low' : 'medium',
+          confirmRequired: false,
+          plannerEnabled: true,
+          handler: async (args) => mobileHandlers[def.name](args as any),
+        });
+      }
 
       // 注册平台采集工具
       const platforms = getAllPlatformConfigs();
