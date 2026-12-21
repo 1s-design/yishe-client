@@ -271,6 +271,15 @@ import {
 } from "./externalProcessManager";
 import { pluginProcessConfigs } from "./externalProcessConfig";
 import { handleClientLogCommand, writeClientLog } from "./clientLogger";
+import {
+  setWorkspaceDirectoryProvider,
+  resolveWorkspaceTmpDir,
+} from "./workspacePaths";
+import {
+  inspectWorkspaceStorage,
+  cleanupWorkspaceStorage,
+  resolveSafeWorkspaceOpenPath,
+} from "./workspaceStorage";
 
 app.commandLine.appendSwitch("disable-background-timer-throttling");
 app.commandLine.appendSwitch("disable-renderer-backgrounding");
@@ -613,6 +622,9 @@ const store = new Store({
     workspaceDirectory: "",
   },
 });
+setWorkspaceDirectoryProvider(() =>
+  String(store.get("workspaceDirectory", "") || ""),
+);
 const AUTH_TOKEN_STORE_KEY = "auth.token";
 
 function normalizeAuthToken(token: unknown): string {
@@ -2397,6 +2409,59 @@ ipcMain.handle("set-workspace-directory", async (_event, path: string) => {
   return false;
 });
 
+ipcMain.handle("workspace-storage:inspect", async () => {
+  const workspaceDir = String(store.get("workspaceDirectory", "") || "").trim();
+  return inspectWorkspaceStorage(workspaceDir || undefined);
+});
+
+ipcMain.handle(
+  "workspace-storage:cleanup",
+  async (
+    _event,
+    payload: { categoryIds?: string[]; olderThanDays?: number },
+  ) => {
+    const workspaceDir = String(store.get("workspaceDirectory", "") || "").trim();
+    const result = cleanupWorkspaceStorage(
+      {
+        categoryIds: Array.isArray(payload?.categoryIds)
+          ? payload.categoryIds
+          : [],
+        olderThanDays: payload?.olderThanDays,
+      },
+      workspaceDir || undefined,
+    );
+    writeMainLog("INFO", "执行工作目录分级清理", {
+      workspaceDir: result.workspaceDir,
+      olderThanDays: result.olderThanDays,
+      categoryIds: payload?.categoryIds || [],
+      freedBytes: result.freedBytes,
+      deletedFiles: result.deletedFiles,
+      keptFiles: result.keptFiles,
+    });
+    return result;
+  },
+);
+
+ipcMain.handle(
+  "workspace-storage:open",
+  async (_event, payload?: { relativePath?: string }) => {
+    const workspaceDir = String(store.get("workspaceDirectory", "") || "").trim();
+    const targetPath = resolveSafeWorkspaceOpenPath(
+      payload?.relativePath,
+      workspaceDir || undefined,
+    );
+    if (!fs.existsSync(targetPath)) {
+      return { opened: false, path: targetPath, message: "目标路径不存在" };
+    }
+    const errMsg = await shell.openPath(targetPath);
+    return {
+      opened: !errMsg,
+      path: targetPath,
+      message: errMsg || "已在系统文件管理器中打开",
+    };
+  },
+);
+
 ipcMain.handle("image-tool:get-status", async () => {
   const { getImageToolStatus } = await getImageToolModule();
   return await getImageToolStatus();
@@ -3428,7 +3493,7 @@ ipcMain.handle(
       if (!imageUrl) return { ok: false, msg: "缺少图片链接" };
       const client = new PinterestClient();
       const destDir = join(
-        process.env.PINTEREST_TMP_DIR || join(app.getPath("temp"), "pinterest"),
+        process.env.PINTEREST_TMP_DIR || resolveWorkspaceTmpDir("pinterest"),
       );
       const filePath = await client.downloadImage(imageUrl, destDir, filename);
       return { ok: true, filePath };
@@ -3490,7 +3555,7 @@ ipcMain.handle(
       const { imageUrl, filename } = payload || {};
       if (!imageUrl) return { ok: false, msg: "缺少图片链接" };
       const destDir = join(
-        process.env.WIKIMEDIA_TMP_DIR || join(app.getPath("temp"), "wikimedia"),
+        process.env.WIKIMEDIA_TMP_DIR || resolveWorkspaceTmpDir("wikimedia"),
       );
       const filePath = await downloadWikimediaImage(
         imageUrl,

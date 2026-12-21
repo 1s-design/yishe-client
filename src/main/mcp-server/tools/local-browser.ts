@@ -9,6 +9,7 @@ import os from 'os';
 import path from 'path';
 import { z } from 'zod';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types';
+import { resolveWorkspaceTmpDir } from '../../workspacePaths';
 
 const DEFAULT_CDP_PORT = 9333;
 const DEFAULT_SCAN_PORTS = [9333, 9334, 9335, 9336, 9337, 9338, 9339, 9222];
@@ -541,7 +542,7 @@ export async function executeCdpScreenshot(args: {
       return toJsonResult({ success: false, error: '截图返回为空' }, true);
     }
 
-    const defaultDir = path.join(os.tmpdir(), 'yishe_screenshots');
+    const defaultDir = resolveWorkspaceTmpDir('browser-screenshots', 'yishe_screenshots');
     fs.mkdirSync(defaultDir, { recursive: true });
     const ext = format === 'png' ? 'png' : 'jpg';
     const targetPath = args.savePath
@@ -877,7 +878,7 @@ export async function executeCdpAct(args: {
           if (act.waitMs) await sleep(act.waitMs);
           output = { uploaded: true, files: act.files };
         } else if (act.type === 'wait_download') {
-          const dir = path.resolve(act.downloadDir || args.downloadDir || path.join(os.tmpdir(), 'yishe_downloads'));
+          const dir = path.resolve(act.downloadDir || args.downloadDir || resolveWorkspaceTmpDir('browser-downloads', 'yishe_downloads'));
           fs.mkdirSync(dir, { recursive: true });
           const timeoutMs = act.timeoutMs || 25_000;
           const deadline = Date.now() + timeoutMs;

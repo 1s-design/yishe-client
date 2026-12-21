@@ -661,15 +661,30 @@ export function injectBrowserPageRuntime(rawPayload = {}) {
   }
 }
 
+const PAGE_RUNTIME_EVALUATE_TIMEOUT_MS = 2500;
+
 export async function installBrowserPageRuntimeForPage(page, payload = {}) {
   if (!page || (typeof page.isClosed === "function" && page.isClosed())) {
     return;
   }
 
+  let timer = null;
   try {
-    await page.evaluate(injectBrowserPageRuntime, normalizePayload(payload));
+    await Promise.race([
+      page.evaluate(injectBrowserPageRuntime, normalizePayload(payload)),
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("installBrowserPageRuntimeForPage timeout")),
+          PAGE_RUNTIME_EVALUATE_TIMEOUT_MS,
+        );
+      }),
+    ]);
   } catch {
-    // 页面导航中、特殊页面或内部页面时忽略
+    // 页面导航中、特殊页面、内部页面或后台挂起标签页时忽略
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
   }
 }
 

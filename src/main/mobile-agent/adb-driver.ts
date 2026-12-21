@@ -8,6 +8,7 @@ import { execFile } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { resolveWorkspaceTmpDir } from '../workspacePaths';
 
 const DEFAULT_ADB_TIMEOUT_MS = 15_000;
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
@@ -389,7 +390,7 @@ export async function captureScreenshot(opts?: {
     throw new Error('真机截屏返回数据为空或异常（请确认屏幕未处于安全防截屏界面）');
   }
 
-  const defaultDir = path.join(os.tmpdir(), 'yishe_mobile_screenshots');
+  const defaultDir = resolveWorkspaceTmpDir('mobile-screenshots', 'yishe_mobile_screenshots');
   fs.mkdirSync(defaultDir, { recursive: true });
   const safeSerial = serial.replace(/[^a-zA-Z0-9_-]/g, '_');
   const targetPath = opts?.savePath

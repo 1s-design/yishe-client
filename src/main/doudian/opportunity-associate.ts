@@ -3,6 +3,8 @@
  */
 
 import * as fs from "fs";
+import * as path from "path";
+import { resolveWorkspaceTmpDir } from "../workspacePaths";
 import {
   appendDoudianLedger,
   calcOpportunityMetricsScore,
@@ -678,7 +680,8 @@ export async function generateDoudianAssociatePlan(params: {
   );
   if (searchOut?.rawSample) {
     try {
-      fs.writeFileSync("/tmp/doudian-clue-sample.json", JSON.stringify(searchOut.rawSample, null, 2), "utf-8");
+      const dumpPath = path.join(resolveWorkspaceTmpDir("doudian"), "doudian-clue-sample.json");
+      fs.writeFileSync(dumpPath, JSON.stringify(searchOut.rawSample, null, 2), "utf-8");
     } catch {
       // ignore debug dump error
     }

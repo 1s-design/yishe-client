@@ -59,7 +59,11 @@ import {
 import { executeEcomSelectionSupplyMatchTask } from "./ecomSelectionSupplyMatch";
 import { getRemoteApiBase, getWsEndpoint, setServiceMode } from "../config/api";
 import { logger } from "./logger";
-import { buildPsdSmartObjectMappings } from "./psdSmartObjectMapping";
+import {
+  buildPsdSmartObjectMappings,
+  isSlotDisabled,
+  resolveSlotFixedImageSource,
+} from "./psdSmartObjectMapping";
 
 type UploaderProfilesResponse = Awaited<ReturnType<typeof getUploaderProfiles>>;
 
@@ -560,6 +564,7 @@ const RUNTIME_REPORTING_SERVICE_KEYS = new Set([
   "file-download",
   "media-collect",
   "client-log",
+  "workspace-storage",
   "mcp-server",
   "local-service",
   "douyin_jingxuan",
@@ -6242,7 +6247,16 @@ function serializeError(error: unknown) {
 }
 
 /**
- * 规范化 Windows 本地路径，去除首尾空格/引号并统一分隔符
+ * 判断路径是否为 Windows 风格路径（盘符路径或 UNC 路径）
+ */
+function isWindowsStylePath(path: string): boolean {
+  return path.startsWith("\\\\") || /^[A-Za-z]:(?:[\\/]|$)/.test(path);
+}
+
+/**
+ * 规范化本地路径，去除首尾空格/引号并按路径风格/平台统一分隔符
+ * - Windows 路径（UNC 或盘符路径）：统一为 `\`
+ * - POSIX 路径（macOS / Linux 以 `/` 开头）：统一为 `/`
  */
 function normalizeWindowsPath(input: string) {
   if (!input) return input;
@@ -6256,21 +6270,43 @@ function normalizeWindowsPath(input: string) {
     return "\\\\" + rest;
   }
 
-  // 标准化分隔符
-  path = path.replace(/[\\/]+/g, "\\");
-  // 标准化盘符格式
-  path = path.replace(
-    /^([A-Za-z]):[\\/]+/,
-    (_, drive) => `${drive.toUpperCase()}:\\`,
-  );
-  return path;
+  // Windows 盘符路径
+  if (/^[A-Za-z]:[\\/]/.test(path)) {
+    path = path.replace(/[\\/]+/g, "\\");
+    path = path.replace(
+      /^([A-Za-z]):[\\/]+/,
+      (_, drive) => `${drive.toUpperCase()}:\\`,
+    );
+    return path;
+  }
+
+  // POSIX 绝对路径（macOS / Linux）
+  if (path.startsWith("/")) {
+    return path.replace(/[\\/]+/g, "/");
+  }
+
+  // 相对路径按当前运行平台处理
+  const isWinPlatform =
+    typeof navigator !== "undefined" && /win/i.test(navigator.platform || "");
+  return path.replace(/[\\/]+/g, isWinPlatform ? "\\" : "/");
 }
 
 function buildPsdTestExportDir(workspaceDir: string) {
   const normalizedWorkspaceDir = normalizeWindowsPath(
     workspaceDir || "",
   ).replace(/[\\/]+$/, "");
-  return normalizedWorkspaceDir ? `${normalizedWorkspaceDir}\\psd-test` : "";
+  if (!normalizedWorkspaceDir) return "";
+  const separator = isWindowsStylePath(normalizedWorkspaceDir) ? "\\" : "/";
+  return `${normalizedWorkspaceDir}${separator}psd-test`;
+}
+
+function buildLocalPublishExportDir(workspaceDir: string) {
+  const normalizedWorkspaceDir = normalizeWindowsPath(
+    workspaceDir || "",
+  ).replace(/[\\/]+$/, "");
+  if (!normalizedWorkspaceDir) return "";
+  const separator = isWindowsStylePath(normalizedWorkspaceDir) ? "\\" : "/";
+  return `${normalizedWorkspaceDir}${separator}publish-local`;
 }
 
 // 图片存储方式由管理端写入套图 meta，客户端只按该任务配置执行，默认沿用 COS。
@@ -7291,11 +7327,13 @@ async function handlePsdSetProduction(
       message: "正在处理PSD文件...",
     });
 
-    // 获取工作目录用于导出；本地图片模式直接复用该目录下的 psd-test，不新增配置
+    // 获取工作目录用于导出；本地图片模式写入独立目录 publish-local，测试/COS 中转仍写入 psd-test
     const workspaceDir = await (window.api as any).getWorkspaceDirectory();
-    const psdTestExportDir = buildPsdTestExportDir(workspaceDir);
     const storageMode = resolvePsdSetImageStorageMode((psdSet as any)?.meta);
     const useLocalImageStorage = storageMode === "local";
+    const psdTestExportDir = useLocalImageStorage
+      ? buildLocalPublishExportDir(workspaceDir)
+      : buildPsdTestExportDir(workspaceDir);
     if (useLocalImageStorage && !psdTestExportDir) {
       throw new Error("本地图片模式需要先在客户端设置工作目录");
     }
@@ -7443,13 +7481,47 @@ async function handlePsdSetProduction(
     };
 
     if (useConfig) {
-      const configSmartObjects = Array.isArray(config.smart_objects)
+      const rawConfigSmartObjects = Array.isArray(config.smart_objects)
         ? config.smart_objects
         : [];
-      if (configSmartObjects.length !== stickerLocalPaths.length) {
+
+      // 解析槽位中写死的固定替换图（fixed_image_url / fixed_image_path / 非空 image_path），disabled: true 的槽位直接跳过下载与替换
+      const configSmartObjects = [];
+      for (let slotIndex = 0; slotIndex < rawConfigSmartObjects.length; slotIndex++) {
+        const rawSlot = rawConfigSmartObjects[slotIndex];
+        if (!rawSlot || typeof rawSlot !== "object") {
+          continue;
+        }
+        if (isSlotDisabled(rawSlot)) {
+          configSmartObjects.push(rawSlot);
+          continue;
+        }
+        const rawFixedSource = resolveSlotFixedImageSource(rawSlot);
+        if (!rawFixedSource) {
+          configSmartObjects.push(rawSlot);
+          continue;
+        }
+        const slotLabel = rawSlot.smart_object_name
+          ? `智能对象[${rawSlot.smart_object_name}]固定替换图`
+          : `智能对象#${slotIndex + 1}固定替换图`;
+        let resolvedFixedPath = await resolveImagePathForProcess(
+          rawFixedSource,
+          slotLabel,
+        );
+        resolvedFixedPath = await processImageToPngIfNeeded(resolvedFixedPath);
+        configSmartObjects.push({
+          ...rawSlot,
+          fixed_image_path: resolvedFixedPath,
+        });
+      }
+
+      const dynamicConfigSlotCount = configSmartObjects.filter(
+        (slot) => !isSlotDisabled(slot) && !resolveSlotFixedImageSource(slot),
+      ).length;
+      if (dynamicConfigSlotCount !== stickerLocalPaths.length) {
         emitter.emit("log", {
           level: "warn",
-          message: `[psd-set] config 中的 smart_objects 数量(${configSmartObjects.length}) 与贴纸数量(${stickerLocalPaths.length})不匹配，将使用实际贴纸数量`,
+          message: `[psd-set] config 中的动态 smart_objects 数量(${dynamicConfigSlotCount}，总槽位=${configSmartObjects.length}) 与贴纸数量(${stickerLocalPaths.length})不匹配，将按映射策略自动分配`,
         });
       }
 
@@ -7481,7 +7553,7 @@ async function handlePsdSetProduction(
 
       emitter.emit("log", {
         level: "info",
-        message: `[psd-set] 使用套图 config 配置: psd_path=${processPayload.psd_path}, export_dir=${processPayload.export_dir}, smart_objects数量=${smartObjects.length}, 映射策略=${mappingResult.strategy}, 场景=${mappingResult.caseKey}, ${mappingResult.caseDescription}, 复用最后图片=${mappingResult.reusedLastImage ? "是" : "否"}, 追加图片槽位=${mappingResult.appendedImageSlots}`,
+        message: `[psd-set] 使用套图 config 配置: psd_path=${processPayload.psd_path}, export_dir=${processPayload.export_dir}, smart_objects数量=${smartObjects.length}(固定图=${mappingResult.fixedSlotCount}, 动态=${mappingResult.dynamicSlotCount}, 已禁用=${mappingResult.disabledSlotCount}), 映射策略=${mappingResult.strategy}, 场景=${mappingResult.caseKey}, ${mappingResult.caseDescription}, 复用最后图片=${mappingResult.reusedLastImage ? "是" : "否"}, 追加图片槽位=${mappingResult.appendedImageSlots}`,
       });
     } else {
       // 使用默认逻辑（套图没有 config 时）
@@ -11063,6 +11135,65 @@ return { captured, finalUrl, matchedText, stage, filterIssues };
         message: action === "delete" ? "客户端日志已删除" : "客户端日志已读取",
         data,
       };
+    },
+  });
+
+  registerLocalService({
+    key: "workspaceStorage",
+    pluginKey: "workspace-storage",
+    label: "工作目录管理",
+    getRuntime: async () => {
+      const nativeApi = getNativeApi() as any;
+      const available = typeof nativeApi?.inspectWorkspaceStorage === "function";
+      return {
+        connected: true,
+        available,
+        status: available ? "connected" : "error",
+        state: available ? "idle" : "error",
+        message: available ? "工作目录扫描与清理可用" : "工作目录管理能力未注入",
+        supportedCommands: ["inspect", "cleanup", "open"],
+        lastCheckedAt: new Date().toISOString(),
+      };
+    },
+    execute: async (command) => {
+      const nativeApi = getNativeApi() as any;
+      const action = String(command.action || "inspect").trim();
+      if (action === "inspect") {
+        if (typeof nativeApi?.inspectWorkspaceStorage !== "function") {
+          throw new Error("当前环境未注入工作目录扫描能力");
+        }
+        const data = await nativeApi.inspectWorkspaceStorage();
+        return {
+          success: true,
+          message: "工作目录扫描完成",
+          data,
+        };
+      }
+      if (action === "cleanup") {
+        if (typeof nativeApi?.cleanupWorkspaceStorage !== "function") {
+          throw new Error("当前环境未注入工作目录清理能力");
+        }
+        const data = await nativeApi.cleanupWorkspaceStorage(command.payload || {});
+        return {
+          success: true,
+          message: `已清理 ${data?.deletedFiles ?? 0} 个文件`,
+          data,
+        };
+      }
+      if (action === "open") {
+        if (typeof nativeApi?.openWorkspaceStoragePath !== "function") {
+          throw new Error("当前环境未注入工作目录打开能力");
+        }
+        const data = await nativeApi.openWorkspaceStoragePath(
+          command.payload?.relativePath,
+        );
+        return {
+          success: Boolean(data?.opened),
+          message: data?.message || "已尝试打开工作目录",
+          data,
+        };
+      }
+      throw new Error(`不支持的工作目录指令: ${action}`);
     },
   });
 

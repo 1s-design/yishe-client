@@ -4,11 +4,11 @@
  */
 
 import axios from 'axios'
-import { app } from 'electron'
 import path from 'path'
 import fs from 'fs'
 import https from 'https'
 import { generateCosKey, uploadFileToCos } from './cos'
+import { resolveWorkspaceTmpDir } from './workspacePaths'
 import { sniffImageFormat } from './imageFormat'
 import { assertCollectImage, resolveCollectImagePolicy } from './alphaTrim'
 
@@ -366,11 +366,8 @@ class CrawlerCollectorService {
           })
           console.log(`☁️  [CrawlerCollector] 上传到 COS: ${filename}`)
           
-          // 保存临时文件
-          const tempDir = path.join(app.getPath('temp'), 'yishe-crawler')
-          if (!fs.existsSync(tempDir)) {
-            fs.mkdirSync(tempDir, { recursive: true })
-          }
+          // 保存临时文件到工作目录 tmp/crawler
+          const tempDir = resolveWorkspaceTmpDir('crawler', 'yishe-crawler')
           const tempFilePath = path.join(tempDir, filename)
           fs.writeFileSync(tempFilePath, imageBuffer)
 

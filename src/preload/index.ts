@@ -69,6 +69,14 @@ const api = {
   getWorkspaceDirectory: () => ipcRenderer.invoke("get-workspace-directory"),
   setWorkspaceDirectory: (path: string) =>
     ipcRenderer.invoke("set-workspace-directory", path),
+  inspectWorkspaceStorage: () =>
+    ipcRenderer.invoke("workspace-storage:inspect"),
+  cleanupWorkspaceStorage: (payload: {
+    categoryIds: string[];
+    olderThanDays?: number;
+  }) => ipcRenderer.invoke("workspace-storage:cleanup", payload),
+  openWorkspaceStoragePath: (relativePath?: string) =>
+    ipcRenderer.invoke("workspace-storage:open", { relativePath }),
   getImageToolStatus: () => ipcRenderer.invoke("image-tool:get-status"),
   startImageToolService: () => ipcRenderer.invoke("image-tool:start"),
   stopImageToolService: () => ipcRenderer.invoke("image-tool:stop"),

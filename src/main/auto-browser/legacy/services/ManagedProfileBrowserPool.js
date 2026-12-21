@@ -1167,9 +1167,19 @@ export async function getOrCreateManagedProfileBrowser(options = {}) {
         logger.warn(`环境 ${profile.id} 设置窗口大小超时/失败（已忽略）:`, error?.message || error);
       });
     }
-    await installBrowserPageRuntime(session.contextInstance, () => buildProfileRuntimePayload(getBrowserProfile(profile.id) || profile), {
-      logger,
-      logLabel: "安装浏览器页面运行时失败:",
+    await withTimeout(
+      installBrowserPageRuntime(
+        session.contextInstance,
+        () => buildProfileRuntimePayload(getBrowserProfile(profile.id) || profile),
+        {
+          logger,
+          logLabel: "安装浏览器页面运行时失败:",
+        },
+      ),
+      POST_CONNECT_STEP_TIMEOUT_MS,
+      "installBrowserPageRuntime",
+    ).catch((error) => {
+      logger.warn(`环境 ${profile.id} 安装页面运行时超时/失败（后续新页面会重试）:`, error?.message || error);
     });
     return wrapBrowserHandle(profile.id);
   }

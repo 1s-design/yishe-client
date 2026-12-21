@@ -6,6 +6,8 @@ import { PageOperator } from "../services/PageOperator.js";
 import { isShopPlatformLoggedIn } from "./shopLoginFeatures.js";
 import { logger } from "../utils/logger.js";
 import { resolveStock, resolvePrice } from "../utils/skuRandom.js";
+// 暂不开启主图视频智能成片，保留模块便于后续恢复
+// import { generateDoudianMainVideo } from "./doudianMainVideo.js";
 
 const PLATFORM_KEY = "doudian";
 const DEFAULT_CREATE_URL = "https://fxg.jinritemai.com/ffa/g/create";
@@ -3402,6 +3404,11 @@ export async function publishToDoudian(publishInfo = {}) {
     const fileInputStartIndex = Number(
       settings.fileInputStartIndex ?? publishInfo.fileInputStartIndex ?? 2,
     );
+    // 暂不开启主图视频智能成片
+    const enableMainVideo = false;
+    const requireMainVideo =
+      settings.requireMainVideo === true ||
+      publishInfo.requireMainVideo === true;
 
     logger.info("开始执行抖店商品发布流程");
     logger.info("抖店发布入参摘要:", {
@@ -3415,6 +3422,8 @@ export async function publishToDoudian(publishInfo = {}) {
       stockValue,
       fileInputStartIndex,
       materialHoverMode: hoverMode,
+      enableMainVideo,
+      requireMainVideo,
     });
 
     const browser = await getOrCreateBrowser({
@@ -3833,6 +3842,31 @@ export async function publishToDoudian(publishInfo = {}) {
     } else {
       logger.info("当前未提供图片，先跳过文件输入步骤");
     }
+
+    let mainVideoResult = {
+      requested: false,
+      fieldFound: false,
+      hadExistingVideo: false,
+      deletedExistingVideo: false,
+      drawerOpened: false,
+      generateClicked: false,
+      applied: false,
+      verified: false,
+      elapsedMs: 0,
+      error: "",
+    };
+    // 暂不开启主图视频智能成片逻辑，保留代码便于后续恢复
+    // if (enableMainVideo && uploadResult.uploadedPaths.length > 0) {
+    //   mainVideoResult.requested = true;
+    //   logger.info("抖店主图视频逻辑：新主图已上传，开始执行智能成片流程");
+    //   mainVideoResult = {
+    //     requested: true,
+    //     ...(await generateDoudianMainVideo(page, { hoverMode })),
+    //   };
+    //   await page.waitForTimeout(400);
+    // } else if (!enableMainVideo) {
+    //   logger.info("抖店主图视频逻辑：配置已关闭主图视频生成，跳过");
+    // }
 
     let detailSectionReady = false;
     try {
@@ -4426,10 +4460,13 @@ export async function publishToDoudian(publishInfo = {}) {
     }
     }
 
+    const mainVideoOk =
+      !requireMainVideo || !mainVideoResult.requested || !!mainVideoResult.verified;
     const success =
       !!titleFilled &&
       !!mainImageActionReady &&
       uploaded > 0 &&
+      mainVideoOk &&
       !!detailSectionReady &&
       descriptionOk &&
       !!productCodeFilled &&
@@ -4446,6 +4483,9 @@ export async function publishToDoudian(publishInfo = {}) {
     if (!titleFilled) failureReasons.push("标题未填写成功");
     if (!mainImageActionReady) failureReasons.push("商品主图区域未准备完成");
     if (uploaded <= 0) failureReasons.push("主图未上传成功");
+    if (requireMainVideo && mainVideoResult.requested && !mainVideoResult.verified) {
+      failureReasons.push("主图视频智能成片未完成");
+    }
     if (!detailSectionReady) failureReasons.push("商品详情未处理成功");
     if (descriptionRequired && !descriptionOk) {
       failureReasons.push("商品描述未填写成功");
@@ -4469,6 +4509,14 @@ export async function publishToDoudian(publishInfo = {}) {
         uploadedNames: uploadResult.uploadedPaths.map(getPathFileName),
         mainImageDeletedCount: mainImageClearResult.deletedCount,
         mainImageRemainingCount: mainImageClearResult.remainingCount,
+        mainVideoRequested: mainVideoResult.requested,
+        mainVideoHadExisting: mainVideoResult.hadExistingVideo,
+        mainVideoDeletedExisting: mainVideoResult.deletedExistingVideo,
+        mainVideoGenerated: mainVideoResult.generateClicked,
+        mainVideoApplied: mainVideoResult.applied,
+        mainVideoVerified: mainVideoResult.verified,
+        mainVideoElapsedMs: mainVideoResult.elapsedMs,
+        mainVideoError: mainVideoResult.error,
         titleFilled,
         titleValue: titleFilled ? title : "",
         mainImageActionReady,

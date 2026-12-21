@@ -6,8 +6,8 @@
 
 import fs from 'fs';
 import http from 'http';
-import os from 'os';
 import path from 'path';
+import { resolveWorkspaceTmpDir } from '../workspacePaths';
 
 const DEFAULT_WDA_HOST = '127.0.0.1';
 const DEFAULT_WDA_PORT = 8100;
@@ -173,12 +173,20 @@ export async function ensureWdaSession(endpoint?: string): Promise<{
   }
   if (!configuredSessions.has(sessionId)) {
     configuredSessions.add(sessionId);
-    // 关闭 XCTest 等待页面静止，防止抖音等视频/动画 App 导致触控超时
+    // 关闭 XCTest 等待页面静止并限制 UI 树快照深度/超时，防止抖音等 60fps 视频 App 触发 50s 快照卡死
     await wdaRequest(
       ep,
       'POST',
       `/session/${sessionId}/appium/settings`,
-      { settings: { waitForIdleTimeout: 0, animationCoolOffTimeout: 0 } },
+      {
+        settings: {
+          waitForIdleTimeout: 0,
+          animationCoolOffTimeout: 0,
+          snapshotMaxDepth: 30,
+          customSnapshotTimeout: 8,
+          shouldUseCompactResponses: true,
+        },
+      },
       5000,
     ).catch(() => undefined);
   }
@@ -229,7 +237,7 @@ export async function captureWdaScreenshot(opts?: {
     throw new Error('iOS WDA 截屏返回数据为空');
   }
   const buf = Buffer.from(base64, 'base64');
-  const defaultDir = path.join(os.tmpdir(), 'yishe_mobile_screenshots');
+  const defaultDir = resolveWorkspaceTmpDir('mobile-screenshots', 'yishe_mobile_screenshots');
   fs.mkdirSync(defaultDir, { recursive: true });
   const safeEp = ep.baseLabel.replace(/[^a-zA-Z0-9_-]/g, '_');
   const targetPath = opts?.savePath
@@ -328,7 +336,7 @@ export async function dumpWdaHierarchy(opts?: {
   nodes: WdaUiNode[];
   texts: string[];
 }> {
-  const ep = parseWdaEndpoint(opts?.endpoint);
+  const { ep } = await ensureWdaSession(opts?.endpoint);
   const { data } = await wdaRequest(ep, 'GET', '/source?format=xml', undefined, 25_000);
   const xml = String(data?.value || '');
   if (!xml.includes('XCUIElementType')) {

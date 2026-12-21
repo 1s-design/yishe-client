@@ -11,6 +11,7 @@ import os from 'os';
 import path from 'path';
 import { z } from 'zod';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types';
+import { resolveWorkspaceTmpDir } from '../../workspacePaths';
 
 export type LocalJobStatus = 'running' | 'exited' | 'stopped' | 'failed';
 
@@ -45,9 +46,7 @@ export function getJobsLogDir(): string {
   if (process.env.YISHE_LOCAL_SHELL_LOG_DIR) {
     return path.resolve(process.env.YISHE_LOCAL_SHELL_LOG_DIR);
   }
-  return process.platform === 'win32'
-    ? path.join(os.tmpdir(), 'yishe_jobs')
-    : '/tmp/yishe_jobs';
+  return resolveWorkspaceTmpDir('shell-jobs', 'yishe_jobs');
 }
 
 function getJobsRegistryPath(): string {
