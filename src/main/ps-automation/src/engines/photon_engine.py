@@ -178,6 +178,8 @@ def _collect_smart_objects(layers: Iterable[dict]) -> list[dict]:
                     "height": int(source_size.get("height") or 0),
                 },
                 "bounds": layer.get("bounds") or {},
+                "filter_bounds": smart_object.get("filterBounds") or {},
+                "smart_filters": smart_object.get("smartFilters") or [],
             }
         )
     return smart_objects
@@ -212,6 +214,32 @@ def _shared_link_layer_ids(smart_object: dict, candidates: list[dict]) -> list[s
     if own_id not in ids:
         ids.insert(0, own_id)
     return ids
+
+
+def _has_offset_puppet_filter(smart_object: dict) -> bool:
+    """检测智能对象是否带有非零 filterBounds 偏移的启用状态操控变形滤镜。
+
+    Photon 0.1.x 在 smartObject.replace 重新求值 filter.psd.puppet 时会忽略
+    裁剪画板产生的负值 filterBounds 偏移，导致印花整体偏移露边；关闭该智能滤镜后
+    即可按智能对象原始透视/蒙版位置满铺，且保留上层独立阴影/高光褶皱图层。
+    """
+    smart_filters = smart_object.get("smart_filters") or []
+    has_enabled_puppet = any(
+        isinstance(flt, dict)
+        and flt.get("filterId") == "filter.psd.puppet"
+        and flt.get("enabled", True) is not False
+        for flt in smart_filters
+    )
+    if not has_enabled_puppet:
+        return False
+
+    filter_bounds = smart_object.get("filter_bounds") or {}
+    try:
+        offset_x = float(filter_bounds.get("x") or 0)
+        offset_y = float(filter_bounds.get("y") or 0)
+    except (TypeError, ValueError):
+        return False
+    return abs(offset_x) > 1.0 or abs(offset_y) > 1.0
 
 
 def _resolve_target_size(smart_object: dict, doc_width: int, doc_height: int) -> tuple[int, int]:
@@ -627,6 +655,26 @@ def replace_and_export_psd_multi_photon(
                         revision,
                     )
                     revision = response.get("revision", revision)
+
+                    found_by_id = {str(item.get("id") or ""): item for item in found}
+                    offset_puppet_ids = [
+                        layer_id
+                        for layer_id in replace_ids
+                        if _has_offset_puppet_filter(found_by_id.get(str(layer_id), {}))
+                    ]
+                    if offset_puppet_ids:
+                        toggle_resp = cli.execute(
+                            "layer.smartFilters.toggle",
+                            {"layerIds": offset_puppet_ids},
+                            document_id,
+                            revision,
+                        )
+                        revision = toggle_resp.get("revision", revision)
+                        print(
+                            "    🔧 检测到带非零 filterBounds 偏移的操控变形滤镜 (filter.psd.puppet)，"
+                            f"已关闭图层 {offset_puppet_ids} 的智能滤镜以避免 Photon 偏移露边"
+                        )
+
                     print(f"✅ [{i}/{len(matched_pairs)}] 智能对象 '{smart_object['name']}' 已替换")
                     processed_count += 1
                 except Exception as e:

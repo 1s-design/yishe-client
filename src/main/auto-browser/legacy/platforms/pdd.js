@@ -887,6 +887,7 @@ function parsePddImageIndexes(value) {
     .replace(/，/g, ",")
     .replace(/（/g, "(")
     .replace(/）/g, ")")
+    .replace(/：/g, ":")
     .replace(/\s+/g, "");
   if (!normalized) return [];
 
@@ -921,12 +922,23 @@ function parsePddImageIndexes(value) {
 
     const shuffleMatch = segment.match(/^shuffle\(([^()]+)\)$/i);
     if (shuffleMatch) {
-      const uniquePool = Array.from(new Set(expandPddIndexPool(shuffleMatch[1])));
+      const parts = shuffleMatch[1].split(":");
+      if (parts.length !== 1 && parts.length !== 2) continue;
+      const uniquePool = Array.from(new Set(expandPddIndexPool(parts[0])));
+      if (!uniquePool.length) continue;
+
+      let count = null;
+      if (parts.length === 2) {
+        if (!/^\d+$/.test(parts[1])) continue;
+        count = Number.parseInt(parts[1], 10);
+        if (count < 1 || count > uniquePool.length) continue;
+      }
+
       for (let i = uniquePool.length - 1; i > 0; i -= 1) {
         const j = Math.floor(Math.random() * (i + 1));
         [uniquePool[i], uniquePool[j]] = [uniquePool[j], uniquePool[i]];
       }
-      indexes.push(...uniquePool);
+      indexes.push(...(count !== null ? uniquePool.slice(0, count) : uniquePool));
     }
   }
 

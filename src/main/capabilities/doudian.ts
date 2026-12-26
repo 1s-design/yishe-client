@@ -28,6 +28,10 @@ import {
   readDoudianLedger,
   removeDoudianClueBlacklist,
 } from "../doudian/title-rules";
+import {
+  enrollDoudianCampaigns,
+  scanDoudianCampaignSquare,
+} from "../doudian/campaign-enroll";
 
 export function registerDoudianCapabilities(): void {
   CapabilityRegistry.register({
@@ -358,6 +362,50 @@ export function registerDoudianCapabilities(): void {
       }
     },
   });
+  CapabilityRegistry.register({
+    namespace: "doudian",
+    name: "campaignScan",
+    description: "扫描抖店「活动广场」所有可报活动，按不降价/不破价防线自动分类并输出待办预警",
+    argsSchema: z.object({
+      profileId: z.string().optional(),
+    }),
+    riskLevel: "read",
+    handler: async (args) => {
+      try {
+        const data = await scanDoudianCampaignSquare({ profileId: args?.profileId });
+        return { success: true, data };
+      } catch (err: any) {
+        return { success: false, error: err?.message || "扫描活动广场失败" };
+      }
+    },
+  });
+
+  CapabilityRegistry.register({
+    namespace: "doudian",
+    name: "campaignEnroll",
+    description: "抖店「活动广场」零让利活动自动批量报名（默认 noDiscountOnly=true 严防降价破价，支持 dryRun 预演）",
+    argsSchema: z.object({
+      profileId: z.string().optional(),
+      noDiscountOnly: z.boolean().optional(),
+      dryRun: z.boolean().optional(),
+      maxActivities: z.number().int().min(1).max(20).optional(),
+    }),
+    riskLevel: "write",
+    handler: async (args) => {
+      try {
+        const data = await enrollDoudianCampaigns({
+          profileId: args?.profileId,
+          noDiscountOnly: args?.noDiscountOnly,
+          dryRun: args?.dryRun,
+          maxActivities: args?.maxActivities,
+        });
+        return { success: true, data };
+      } catch (err: any) {
+        return { success: false, error: err?.message || "执行活动自动报名失败" };
+      }
+    },
+  });
+
   // 客户端启动后延时检查是否需要断点续跑（只在上次是「应跑」状态时触发）
   try {
     resumeDoudianAutoRunnerOnStartup(20_000);
