@@ -377,7 +377,9 @@ def apply_overlays_to_image(
                 print(f"    ⚠️ 贴片[{idx}] 缺少 image_path，已跳过")
             continue
 
-        path = Path(stamp_path)
+        from .ps_image_guard import ensure_ps_compatible_image
+
+        path = Path(ensure_ps_compatible_image(stamp_path))
         if not path.exists():
             raise FileNotFoundError(f"贴片图文件不存在: {path}")
 

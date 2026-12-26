@@ -16,7 +16,7 @@ except ImportError:
     ActionReference = None
     DialogModes = None
 
-from .utils import resize_image_in_tiles, validate_job_inputs
+from .utils import ensure_ps_compatible_image, resize_image_in_tiles, validate_job_inputs
 from .utils.memory_guard import purge_photoshop
 
 
@@ -48,6 +48,7 @@ def pick_layer(doc, artboard_name: Optional[str]):
 
 def _prepare_resized_image(png_path: Path, smart_doc, export_dir: Path, tile_size: int) -> Path:
     """准备缩放后的图片文件。"""
+    png_path = Path(ensure_ps_compatible_image(png_path))
     with Image.open(png_path) as img:
         # 保留透明通道：RGBA、LA 模式保持原样，P 模式如果有透明通道则转换为 RGBA
         # 只有不包含透明通道的图片才转换为 RGB

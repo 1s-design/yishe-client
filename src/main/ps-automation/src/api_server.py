@@ -44,6 +44,23 @@ sys.path.insert(0, str(project_root))
 # 默认输出目录（与服务启动文件同级的 output 目录）
 DEFAULT_EXPORT_DIR = project_root / "output"
 
+# 允许进入 /processPsd 的图片格式；WebP 会被接受但统一先转成 PNG，避免 Photoshop 直接处理 WebP 出现未知问题
+SUPPORTED_IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif', '.webp'}
+
+
+def normalize_webp_to_png(image_path: Optional[str]) -> Optional[str]:
+    """按文件内容而非扩展名做 PS 格式守卫，统一将 WebP / 伪装扩展名图片栅格化为 PNG。
+
+    素材缓存中存在大量「扩展名 .png/.jpg，实际内容 WebP」的文件，只按后缀判断
+    会让 WebP 绕过转换进入 Photoshop。这里与核心替换层共用同一守卫，
+    保证送入 PS 的图片内容与扩展名都是 PS 原生格式。
+    """
+    try:
+        from src.utils.ps_image_guard import ensure_ps_compatible_image
+    except ImportError:
+        from .utils.ps_image_guard import ensure_ps_compatible_image
+    return ensure_ps_compatible_image(image_path)
+
 
 def sanitize_filename_component(value: Optional[str], fallback: str = "output", max_length: int = 120) -> str:
     """生成 Windows/Photoshop 友好的文件名片段。"""
@@ -443,7 +460,7 @@ class SmartObjectConfig(BaseModel):
     def validate_image(cls, v):
         """验证图片文件路径格式（不检查文件是否存在，文件存在性检查在实际处理时进行）"""
         path = Path(v)
-        valid_extensions = {'.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif'}
+        valid_extensions = SUPPORTED_IMAGE_EXTENSIONS
         if path.suffix.lower() not in valid_extensions:
             raise ValueError(f"不支持的图片格式: {v}，支持的格式: {', '.join(valid_extensions)}")
         # 只验证格式，不检查文件是否存在
@@ -456,7 +473,7 @@ class SmartObjectConfig(BaseModel):
         if v is None or not str(v).strip():
             return None
         path = Path(v)
-        valid_extensions = {'.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif'}
+        valid_extensions = SUPPORTED_IMAGE_EXTENSIONS
         if path.suffix.lower() not in valid_extensions:
             raise ValueError(f"不支持的背景图片格式: {v}，支持的格式: {', '.join(valid_extensions)}")
         return str(v).strip()
@@ -561,7 +578,7 @@ class DefaultOptions(BaseModel):
         if v is None or not str(v).strip():
             return None
         path = Path(v)
-        valid_extensions = {'.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif'}
+        valid_extensions = SUPPORTED_IMAGE_EXTENSIONS
         if path.suffix.lower() not in valid_extensions:
             raise ValueError(f"不支持的背景图片格式: {v}，支持的格式: {', '.join(valid_extensions)}")
         return str(v).strip()
@@ -611,7 +628,7 @@ class OverlayImageConfig(BaseModel):
     @validator('image_path')
     def validate_image(cls, v):
         path = Path(v)
-        valid_extensions = {'.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif'}
+        valid_extensions = SUPPORTED_IMAGE_EXTENSIONS
         if path.suffix.lower() not in valid_extensions:
             raise ValueError(f"不支持的贴片图片格式: {v}，支持的格式: {', '.join(valid_extensions)}")
         return v
@@ -1135,7 +1152,7 @@ class ProcessRequest(BaseModel):
         if v is None:
             return v
         path = Path(v)
-        valid_extensions = {'.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif'}
+        valid_extensions = SUPPORTED_IMAGE_EXTENSIONS
         if path.suffix.lower() not in valid_extensions:
             raise ValueError(f"不支持的图片格式: {v}，支持的格式: {', '.join(valid_extensions)}")
         return v
@@ -1146,7 +1163,7 @@ class ProcessRequest(BaseModel):
         if v is None:
             return v
         path = Path(v)
-        valid_extensions = {'.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif'}
+        valid_extensions = SUPPORTED_IMAGE_EXTENSIONS
         if path.suffix.lower() not in valid_extensions:
             raise ValueError(f"不支持的背景图片格式: {v}，支持的格式: {', '.join(valid_extensions)}")
         return v
@@ -1849,7 +1866,10 @@ async def health_check():
     summary="处理 PSD 文件（支持单个或多个智能对象）",
     description="""
     替换 PSD 中的智能对象并导出图片。
-    
+
+    **图片格式说明**：接受 jpg/jpeg/png/bmp/tiff/tif/webp；其中 WebP 会在进入 Photoshop/Photon 前统一转换为 PNG，
+    避免 PS 直接处理 WebP 产生未知问题。
+
     **支持两种格式**：
     
     ### 1. 旧格式（向后兼容）：单个智能对象
@@ -1973,6 +1993,10 @@ async def process_psd(request: ProcessRequest, response: Response):
         overlays_config = [item.dict() for item in request.overlays] if request.overlays else None
         if overlays_config:
             print(f"🏷️ API层: 收到 {len(overlays_config)} 条导出后贴片(overlays)配置")
+            for overlay in overlays_config:
+                for overlay_image in overlay.get('images') or []:
+                    if overlay_image.get('image_path'):
+                        overlay_image['image_path'] = normalize_webp_to_png(overlay_image['image_path'])
 
         # 判断使用新格式还是旧格式
         if request.smart_objects is not None:
@@ -1997,14 +2021,14 @@ async def process_psd(request: ProcessRequest, response: Response):
             for so_config in request.smart_objects:
                 so_dict = {
                     'smart_object_name': so_config.smart_object_name,
-                    'image_path': so_config.image_path,
+                    'image_path': normalize_webp_to_png(so_config.image_path),
                     'resize_mode': so_config.resize_mode or default_resize_mode,
                     'tile_size': so_config.tile_size or default_tile_size,
                     'rotation': so_config.rotation if so_config.rotation is not None else default_rotation,
                 }
                 background_image_path = so_config.background_image_path or default_background_image_path
                 if background_image_path:
-                    so_dict['background_image_path'] = background_image_path
+                    so_dict['background_image_path'] = normalize_webp_to_png(background_image_path)
                 # 处理 custom_options
                 if so_config.resize_mode == 'custom' and so_config.custom_options:
                     so_dict['custom_options'] = so_config.custom_options.dict()
@@ -2047,13 +2071,13 @@ async def process_psd(request: ProcessRequest, response: Response):
                 # 构建单个智能对象的配置
                 smart_object_config = {
                     'smart_object_name': request.smart_object_name,
-                    'image_path': request.image_path,
+                    'image_path': normalize_webp_to_png(request.image_path),
                     'resize_mode': request.resize_mode,
                     'tile_size': request.tile_size,
                     'rotation': request.rotation or 0,
                 }
                 if request.background_image_path:
-                    smart_object_config['background_image_path'] = request.background_image_path
+                    smart_object_config['background_image_path'] = normalize_webp_to_png(request.background_image_path)
 
                 # 如果使用自定义模式，添加 custom_options
                 if request.resize_mode == 'custom' and request.custom_options:

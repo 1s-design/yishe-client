@@ -20,6 +20,7 @@ from .photon_cli import PhotonCli, PhotonCliError
 
 try:
     from ..utils.permission_utils import check_write_permission
+    from ..utils.ps_image_guard import ensure_ps_compatible_image
     from ..utils.image_utils import (
         apply_overlays_to_image,
         compose_contain_with_cover_background,
@@ -28,6 +29,7 @@ try:
     )
 except ImportError:
     from src.utils.permission_utils import check_write_permission
+    from src.utils.ps_image_guard import ensure_ps_compatible_image
     from src.utils.image_utils import (
         apply_overlays_to_image,
         compose_contain_with_cover_background,
@@ -241,6 +243,9 @@ def _prepare_image(
     rotation: float,
 ) -> Path:
     """与 PS 引擎完全一致的素材预处理（EXIF 校正 → 模式归一 → 旋转 → 缩放/合成）。"""
+    image_path = Path(ensure_ps_compatible_image(image_path))
+    if background_image_path:
+        background_image_path = Path(ensure_ps_compatible_image(background_image_path))
     target_width, target_height = target_size
     from PIL import Image, ImageOps
 

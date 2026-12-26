@@ -19,6 +19,7 @@ IGNORE_SMART_OBJECT_PREFIX = "ignore"
 # 支持相对导入和绝对导入
 try:
     from .utils.permission_utils import check_write_permission
+    from .utils.ps_image_guard import ensure_ps_compatible_image
     from .smart_object_replacer import replace_smart_object_content
     from .utils import create_photoshop_session
     from .utils.image_utils import apply_overlays_to_image, match_overlay_for_artboard
@@ -27,6 +28,7 @@ try:
 except ImportError:
     try:
         from src.utils.permission_utils import check_write_permission
+        from src.utils.ps_image_guard import ensure_ps_compatible_image
         from src.smart_object_replacer import replace_smart_object_content
         from src.utils import create_photoshop_session
         from src.utils.image_utils import apply_overlays_to_image, match_overlay_for_artboard
@@ -367,11 +369,15 @@ def replace_and_export_psd_multi(
             for i, (so, so_config) in enumerate(matched_pairs, 1):
                 print(f"\n⏳ [{i}/{len(matched_pairs)}] 正在替换智能对象: {so['name']}...")
                 try:
-                    image_path = Path(so_config['image_path'])
+                    image_path = Path(ensure_ps_compatible_image(so_config['image_path']))
                     resize_mode = so_config.get('resize_mode', 'contain')
                     tile_size = so_config.get('tile_size', 512)
                     custom_options = so_config.get('custom_options')
-                    background_image_path = so_config.get('background_image_path')
+                    background_image_path = (
+                        ensure_ps_compatible_image(so_config.get('background_image_path'))
+                        if so_config.get('background_image_path')
+                        else None
+                    )
                     rotation = float(so_config.get('rotation', 0))
 
                     replace_smart_object_content(

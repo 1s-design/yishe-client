@@ -1,6 +1,7 @@
 """通用工具函数包。"""
 
 from .file_utils import validate_job_inputs
+from .ps_image_guard import detect_real_image_format, ensure_ps_compatible_image
 from .image_utils import (
     apply_overlays_to_image,
     compose_contain_with_cover_background,
@@ -19,6 +20,9 @@ from .photoshop_process import (
 __all__ = [
     # 文件工具
     "validate_job_inputs",
+    # Photoshop 图片格式守卫
+    "detect_real_image_format",
+    "ensure_ps_compatible_image",
     # 图像工具
     "compose_contain_with_cover_background",
     "resize_image_in_tiles",

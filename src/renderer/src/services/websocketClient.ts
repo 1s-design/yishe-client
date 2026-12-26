@@ -7071,12 +7071,13 @@ async function handlePsdSetProduction(
 
         return pngFilePath;
       } catch (convertError) {
+        const errorText = serializeError(convertError);
         emitter.emit("log", {
           level: "error",
-          message: `[psd-set] ${formatLabel}转PNG失败，使用原始文件: ${serializeError(convertError)}`,
+          message: `[psd-set] ${formatLabel}转PNG失败: ${errorText}`,
         });
-        // 如果转换失败，继续使用原始文件
-        return imagePath;
+        // 转换失败直接中断，避免把原始 WebP/SVG 送入 PS 引发未知问题或 422
+        throw new Error(`${formatLabel}转PNG失败: ${errorText}`);
       }
     };
 

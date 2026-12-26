@@ -25,10 +25,18 @@ except ImportError:
 
 # 支持相对导入和绝对导入
 try:
-    from .utils import compose_contain_with_cover_background, resize_image_in_tiles
+    from .utils import (
+        compose_contain_with_cover_background,
+        ensure_ps_compatible_image,
+        resize_image_in_tiles,
+    )
 except ImportError:
     try:
-        from src.utils import compose_contain_with_cover_background, resize_image_in_tiles
+        from src.utils import (
+            compose_contain_with_cover_background,
+            ensure_ps_compatible_image,
+            resize_image_in_tiles,
+        )
     except ImportError:
         raise ImportError("无法导入图像处理工具")
 
@@ -77,6 +85,11 @@ def replace_smart_object_content(
         background_image_path: contain 模式下可选背景图。背景图会先 cover 铺满，再叠放 contain 后的素材图。
         rotation: 图片旋转角度（度），在裁剪/缩放之前旋转原图。0=不旋转，支持 90/180/270 或任意角度。
     """
+    # 内容级格式守卫：按文件头识别 WebP/伪装扩展名并转 PNG，绝不交给 PS 直接处理
+    image_path = Path(ensure_ps_compatible_image(image_path))
+    if background_image_path:
+        background_image_path = Path(ensure_ps_compatible_image(background_image_path))
+
     # 设置当前活动图层
     doc.activeLayer = layer
     
