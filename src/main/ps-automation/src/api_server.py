@@ -6,6 +6,7 @@ PSD 智能对象替换 API 服务
 import os
 import sys
 import re
+import uuid
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Union
 from datetime import datetime
@@ -95,30 +96,31 @@ def sanitize_output_filename(filename: str, fallback_stem: str = "output") -> st
 
 def generate_unique_filename(original_filename: Optional[str], psd_path: Path) -> str:
     """
-    生成带时间戳的唯一文件名，防止文件被覆盖
+    生成带时间戳与随机短码的唯一文件名，防止同模板并发/连续导出时文件被覆盖。
+    只截断前缀 stem，确保唯一后缀永远不会被 max_length 截断。
     
     Args:
         original_filename: 原始文件名（可选，如 None 则使用 PSD 文件名）
         psd_path: PSD 文件路径，用于生成默认文件名
     
     Returns:
-        带时间戳的唯一文件名
+        带时间戳和随机短码的唯一文件名
     """
-    # 生成时间戳（格式：YYYYMMDD_HHMMSS_毫秒，确保唯一性）
+    # 生成时间戳（YYYYMMDD_HHMMSS_毫秒）+ 6位随机十六进制，确保唯一性
     now = datetime.now()
-    timestamp = now.strftime("%Y%m%d_%H%M%S_%f")[:-3]  # 保留毫秒的前3位（微秒转毫秒）
+    timestamp = now.strftime("%Y%m%d_%H%M%S_%f")[:-3]
+    unique_tag = f"{timestamp}_{uuid.uuid4().hex[:6]}"
     
     if original_filename:
-        # 如果指定了文件名，在文件名和扩展名之间插入时间戳
-        # 例如：result.png -> result_20241201_123456.png
         filename_path = Path(original_filename)
-        stem = sanitize_filename_component(filename_path.stem, fallback="result")
+        # 仅截断原始前缀，为 _{unique_tag} 留足空间，避免二次截断切掉时间戳
+        stem = sanitize_filename_component(filename_path.stem, fallback="result", max_length=64)
         suffix = filename_path.suffix or ".png"
-        return sanitize_output_filename(f"{stem}_{timestamp}{suffix}", fallback_stem="result")
+        return sanitize_output_filename(f"{stem}_{unique_tag}{suffix}", fallback_stem="result")
     else:
-        # 如果未指定文件名，使用 PSD 文件名 + 时间戳
-        psd_stem = sanitize_filename_component(psd_path.stem, fallback="psd")
-        return sanitize_output_filename(f"{psd_stem}_export_{timestamp}.png", fallback_stem="psd")
+        # 仅截断 PSD 前缀，为 _export_{unique_tag} 留足空间，避免长 PSD 名切掉时间戳导致覆盖
+        psd_stem = sanitize_filename_component(psd_path.stem, fallback="psd", max_length=64)
+        return sanitize_output_filename(f"{psd_stem}_export_{unique_tag}.png", fallback_stem="psd")
 
 def format_time(seconds: float) -> str:
     """
