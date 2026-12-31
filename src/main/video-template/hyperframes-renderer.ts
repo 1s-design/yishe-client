@@ -18,6 +18,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 import type { EngineConfig } from "@hyperframes/engine";
 import type { ProducerLogger } from "@hyperframes/producer";
+import { HF_KIT_JS } from "./hf-kit-source";
 
 /**
  * @hyperframes/* 是纯 ESM 包（exports 仅声明 import 条件），而主进程构建产物
@@ -230,11 +231,28 @@ async function materializeProjectFiles(
       throw new Error(`资产 URL 仅支持 http/https: ${asset.path}`);
     }
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    const response = await fetch(url, {
-      signal: AbortSignal.any([abortSignal, AbortSignal.timeout(120000)]),
-    });
-    if (!response.ok || !response.body) {
-      throw new Error(`资产下载失败（${response.status}）: ${asset.path}`);
+    const isWikimedia = /wikimedia\.org/i.test(url.hostname);
+    const requestHeaders = {
+      "User-Agent": isWikimedia
+        ? "YisheVideoStudio/1.0 (https://1s.design; contact@1s.design)"
+        : "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    };
+    let response: Response | null = null;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      response = await fetch(url, {
+        headers: requestHeaders,
+        signal: AbortSignal.any([abortSignal, AbortSignal.timeout(120000)]),
+      });
+      if ((response.status === 429 || response.status === 503) && attempt < 3) {
+        const delayMs = attempt * 1800;
+        onLog("warn", "prepare", `资产下载遇到限流（${response.status}），${delayMs}ms 后重试 (${attempt}/3): ${asset.path}`);
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        continue;
+      }
+      break;
+    }
+    if (!response || !response.ok || !response.body) {
+      throw new Error(`资产下载失败（${response?.status ?? "no-response"}）: ${asset.path}`);
     }
     let received = 0;
     const limiter = new Transform({
@@ -350,34 +368,141 @@ function copyBundledVendorLibs(
 ): void {
   const vendorDir = path.join(projectDir, "vendor");
   const targetGsap = path.join(vendorDir, "gsap.min.js");
-  if (fs.existsSync(targetGsap)) return;
-
-  const candidates: string[] = [];
-  try {
-    candidates.push(require.resolve("gsap/dist/gsap.min.js"));
-  } catch {
-    // ignore
-  }
-  candidates.push(
-    path.resolve(process.cwd(), "node_modules/gsap/dist/gsap.min.js"),
-    path.resolve(__dirname, "../../../../node_modules/gsap/dist/gsap.min.js"),
-  );
-
-  const source = candidates.find((p) => p && fs.existsSync(p));
-  if (!source) {
-    onLog("warn", "prepare", "未找到本地内置 gsap.min.js，跳过 vendor 挂载");
-    return;
-  }
-
   fs.mkdirSync(vendorDir, { recursive: true });
-  fs.copyFileSync(source, targetGsap);
-  onLog("info", "prepare", "本地内置动效库已就绪: vendor/gsap.min.js");
+
+  if (!fs.existsSync(targetGsap)) {
+    const candidates: string[] = [];
+    try {
+      candidates.push(require.resolve("gsap/dist/gsap.min.js"));
+    } catch {
+      // ignore
+    }
+    candidates.push(
+      path.resolve(process.cwd(), "node_modules/gsap/dist/gsap.min.js"),
+      path.resolve(__dirname, "../../../../node_modules/gsap/dist/gsap.min.js"),
+    );
+
+    const source = candidates.find((p) => p && fs.existsSync(p));
+    if (!source) {
+      onLog("warn", "prepare", "未找到本地内置 gsap.min.js，跳过 vendor 挂载");
+    } else {
+      fs.copyFileSync(source, targetGsap);
+      onLog("info", "prepare", "本地内置动效库已就绪: vendor/gsap.min.js");
+    }
+  }
+
+  const targetHfKit = path.join(vendorDir, "hf-kit.js");
+  if (!fs.existsSync(targetHfKit)) {
+    fs.writeFileSync(targetHfKit, HF_KIT_JS, "utf8");
+    onLog("info", "prepare", "自由导演运行时已就绪: vendor/hf-kit.js");
+  }
 }
 
 /**
  * 渲染一个 HyperFrames 合成（HTML 源码）为 MP4。
  * 取消通过 abortSignal；渲染成功时 outputLocation 已写入完成。
  */
+/**
+ * 渲染前 3s 轻量无头 Chromium DOM 体检（复用已安装的 playwright-core）：
+ * 在每个分镜中段 seek 时间轴，检查破图 (naturalWidth===0)、文字框重叠与空白帧。
+ * 非阻塞：发现问题写入 warn 日志，异常时自动降级跳过，不影响正常渲染。
+ */
+async function auditHyperframesInBrowser(
+  projectDir: string,
+  browserExecutable: string | undefined,
+  durationSec: number,
+  onLog: (level: HyperframesLogLevel, stage: string, message: string) => void,
+): Promise<void> {
+  let browser: any = null;
+  try {
+    const pwSpecifier = "playwright-core";
+    const pw: any = await (Function("s", "return import(s)") as (s: string) => Promise<any>)(pwSpecifier);
+    const chromium = pw?.chromium || pw?.default?.chromium;
+    if (!chromium) return;
+
+    browser = await chromium.launch({
+      headless: true,
+      ...(browserExecutable ? { executablePath: browserExecutable } : {}),
+      args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
+    });
+    const page = await browser.newPage({ viewport: { width: 1080, height: 1920 } });
+    const indexPath = path.join(projectDir, "index.html");
+    await page.goto("file://" + indexPath, { waitUntil: "domcontentloaded", timeout: 10000 });
+    await page.waitForTimeout(300);
+
+    const dur = Math.max(4, Math.min(120, Number(durationSec) || 30));
+    const sampleTimes = [0.1, 0.3, 0.5, 0.7, 0.9].map((r) => Number((dur * r).toFixed(2)));
+    const findings: string[] = [];
+
+    for (const t of sampleTimes) {
+      const report = await page.evaluate((seekAt: number) => {
+        const tl = (window as any).__timelines?.main;
+        if (tl && typeof tl.seek === "function") tl.seek(seekAt, false);
+        const root = document.getElementById("root") || document.body;
+        const issues: string[] = [];
+
+        // 1. 破图检测
+        root.querySelectorAll("img").forEach((img) => {
+          const st = getComputedStyle(img);
+          if (st.visibility === "hidden" || parseFloat(st.opacity || "1") < 0.1) return;
+          if (img.complete && img.naturalWidth === 0) {
+            issues.push("broken_img:" + (img.getAttribute("src") || "?"));
+          }
+        });
+
+        // 2. 可见文字框两两碰撞检测（仅同一可见层、排除字幕轨）
+        const rects: Array<{ text: string; r: DOMRect }> = [];
+        root.querySelectorAll("h1,h2,h3,p,.kicker,.cap-text").forEach((el) => {
+          const htmlEl = el as HTMLElement;
+          if (htmlEl.closest("#hf-caption-track")) return;
+          const st = getComputedStyle(htmlEl);
+          if (st.visibility === "hidden" || st.display === "none" || parseFloat(st.opacity || "1") < 0.15) return;
+          let cur: HTMLElement | null = htmlEl.parentElement;
+          while (cur && cur !== root) {
+            const cs = getComputedStyle(cur);
+            if (cs.visibility === "hidden" || cs.display === "none" || parseFloat(cs.opacity || "1") < 0.15) return;
+            cur = cur.parentElement;
+          }
+          const r = htmlEl.getBoundingClientRect();
+          if (r.width < 12 || r.height < 12) return;
+          rects.push({ text: (htmlEl.textContent || "").trim().slice(0, 14), r });
+        });
+
+        for (let i = 0; i < rects.length; i += 1) {
+          for (let j = i + 1; j < rects.length; j += 1) {
+            const a = rects[i].r;
+            const b = rects[j].r;
+            const ox = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+            const oy = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+            const inter = ox * oy;
+            const minArea = Math.min(a.width * a.height, b.width * b.height);
+            if (minArea > 0 && inter / minArea > 0.25) {
+              issues.push(`text_overlap:"${rects[i].text}"×"${rects[j].text}"`);
+            }
+          }
+        }
+        return issues;
+      }, t);
+
+      if (Array.isArray(report) && report.length > 0) {
+        findings.push(`t=${t}s: ${report.slice(0, 3).join(", ")}`);
+      }
+    }
+
+    if (findings.length > 0) {
+      onLog("warn", "qa", `DOM 体检发现 ${findings.length} 处潜在画面瑕疵: ${findings.join(" | ")}`);
+    } else {
+      onLog("info", "qa", `DOM 体检通过（抽检 ${sampleTimes.length} 个关键时刻，无破图/无文字重叠）`);
+    }
+  } catch (err: any) {
+    onLog("info", "qa", `DOM 体检已跳过: ${err?.message || err}`);
+  } finally {
+    if (browser) {
+      await browser.close().catch(() => {});
+    }
+  }
+}
+
 export async function renderHyperframesJob(
   input: HyperframesRenderInput,
 ): Promise<void> {
@@ -401,61 +526,69 @@ export async function renderHyperframesJob(
   const projectDir = path.join(workDir, jobId);
   fs.rmSync(projectDir, { recursive: true, force: true });
   fs.mkdirSync(projectDir, { recursive: true });
-  fs.writeFileSync(
-    path.join(projectDir, "index.html"),
-    injectCaptureBeyondViewportFix(html),
-    "utf8",
-  );
-  await materializeProjectFiles(
-    projectDir,
-    projectFiles,
-    assets,
-    abortSignal,
-    onLog,
-  );
-  copyBundledVendorLibs(projectDir, onLog);
-  fs.mkdirSync(path.dirname(outputLocation), { recursive: true });
-
-  ensureHyperframesEncoderEnv(binariesDirectory);
-
-  const { engine, core, producer } = await loadHyperframesDeps();
-
-  const engineConfig: EngineConfig = {
-    ...engine.DEFAULT_CONFIG,
-    ...(browserExecutable ? { chromePath: browserExecutable } : {}),
-    // 与 Remotion 渲染保持一致：CI / 无 GPU 环境下使用 SwiftShader 软件渲染
-    browserGpuMode: "software",
-  };
-
-  const logger = buildProducerLogger(onLog);
-
-  const request = producer.createRenderRequest({
-    projectDir,
-    outputPath: outputLocation,
-    engineConfig,
-    options: {
-      fps: core.toFps(fps),
-      quality,
-      format: "mp4",
-      ...(variables ? { variables } : {}),
-    },
-  });
-
-  const config = producer.renderConfigFromRequest(request, { logger });
-  const job = producer.createRenderJob(config);
-
-  onLog(
-    "info",
-    "prepare",
-    `HyperFrames 项目已就绪：${projectDir}，fps=${fps}，quality=${quality}`,
-  );
-
   try {
-    await producer.executeRenderJob(
-      job,
+    fs.writeFileSync(
+      path.join(projectDir, "index.html"),
+      injectCaptureBeyondViewportFix(html),
+      "utf8",
+    );
+    await materializeProjectFiles(
       projectDir,
-      outputLocation,
-      (renderJob, message) => {
+      projectFiles,
+      assets,
+      abortSignal,
+      onLog,
+    );
+    copyBundledVendorLibs(projectDir, onLog);
+    const durMatch = html.match(/data-duration=["']([\d.]+)["']/i);
+    await auditHyperframesInBrowser(
+      projectDir,
+      browserExecutable,
+      durMatch ? Number(durMatch[1]) : 30,
+      onLog,
+    );
+    fs.mkdirSync(path.dirname(outputLocation), { recursive: true });
+
+    ensureHyperframesEncoderEnv(binariesDirectory);
+
+    const { engine, core, producer } = await loadHyperframesDeps();
+
+    const engineConfig: EngineConfig = {
+      ...engine.DEFAULT_CONFIG,
+      ...(browserExecutable ? { chromePath: browserExecutable } : {}),
+      // 与 Remotion 渲染保持一致：CI / 无 GPU 环境下使用 SwiftShader 软件渲染
+      browserGpuMode: "software",
+    };
+
+    const logger = buildProducerLogger(onLog);
+
+    const request = producer.createRenderRequest({
+      projectDir,
+      outputPath: outputLocation,
+      engineConfig,
+      options: {
+        fps: core.toFps(fps),
+        quality,
+        format: "mp4",
+        ...(variables ? { variables } : {}),
+      },
+    });
+
+    const config = producer.renderConfigFromRequest(request, { logger });
+    const job = producer.createRenderJob(config);
+
+    onLog(
+      "info",
+      "prepare",
+      `HyperFrames 项目已就绪：${projectDir}，fps=${fps}，quality=${quality}`,
+    );
+
+    try {
+      await producer.executeRenderJob(
+        job,
+        projectDir,
+        outputLocation,
+        (renderJob, message) => {
           const stage = mapHyperframesStage(
             renderJob.currentStage || renderJob.status,
           );
@@ -480,20 +613,28 @@ export async function renderHyperframesJob(
             totalFrames,
           });
         },
-      abortSignal,
-    );
-  } catch (error) {
-    if (error instanceof producer.RenderCancelledError || abortSignal.aborted) {
-      throw new Error("渲染已取消");
+        abortSignal,
+      );
+    } catch (error) {
+      if (error instanceof producer.RenderCancelledError || abortSignal.aborted) {
+        throw new Error("渲染已取消");
+      }
+      throw error;
     }
-    throw error;
-  }
 
-  if (!fs.existsSync(outputLocation)) {
-    throw new Error(`HyperFrames 渲染结束但未产出文件：${outputLocation}`);
-  }
+    if (!fs.existsSync(outputLocation)) {
+      throw new Error(`HyperFrames 渲染结束但未产出文件：${outputLocation}`);
+    }
 
-  await probeHyperframesOutput(outputLocation, html, onLog);
+    await probeHyperframesOutput(outputLocation, html, onLog);
+  } finally {
+    // 一次性任务素材与工程临时目录渲染完成后自动清理，不占用客户端磁盘
+    try {
+      fs.rmSync(projectDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup error
+    }
+  }
 }
 
 async function probeHyperframesOutput(

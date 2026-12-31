@@ -3652,6 +3652,8 @@ function shouldPersistRemotionRecordStatus(
     remotionVideoUrl: payload.remotionVideoUrl || null,
     resultUrl: payload.resultUrl || null,
     url: payload.url || null,
+    storageType: payload.storageType || null,
+    localPath: payload.localPath || null,
     queueStatus: getRemotionPayloadMetaValue(payload, "queueStatus"),
     queuePosition: getRemotionPayloadMetaValue(payload, "queuePosition"),
     queueAheadCount: getRemotionPayloadMetaValue(payload, "queueAheadCount"),
@@ -3773,6 +3775,10 @@ async function syncRemotionRecordStatus(
 async function executeRemotionRender(command: ServiceCommandEnvelope) {
   const recordId = String(command.payload?.recordId || "").trim();
   const templateId = String(command.payload?.templateId || "").trim();
+  const storageType: "local" | "cloud" =
+    String(command.payload?.storageType || "").trim().toLowerCase() === "cloud"
+      ? "cloud"
+      : "local";
   if (!recordId) {
     throw new Error("缺少 recordId");
   }
@@ -3877,6 +3883,46 @@ async function executeRemotionRender(command: ServiceCommandEnvelope) {
 
       if (status === "completed") {
         const completedQueuePayload = buildRemotionQueuePayload(null, payload);
+        const renderedLocalPath =
+          String(payload?.localPath || payload?.videoUrl || "").trim() || null;
+
+        if (storageType === "local") {
+          if (!renderedLocalPath) {
+            throw new Error("视频渲染完成，但未获取到本地文件路径");
+          }
+          await syncRemotionRecordStatus(
+            recordId,
+            {
+              status: "success",
+              progress: 100,
+              message: "视频渲染完成（已存至客户端本地目录）",
+              storageType: "local",
+              localPath: renderedLocalPath,
+              remotionJobId: jobId,
+              ...completedQueuePayload,
+              responseData: {
+                ...payload,
+                ...completedQueuePayload,
+                storageType: "local",
+                localPath: renderedLocalPath,
+                serviceUrl: payload?.videoUrl || null,
+              },
+            },
+            { persist: "always" },
+          );
+          void syncServiceRuntime("video-template");
+          return {
+            success: true,
+            message: "Video Template 视频渲染完成（本地存储）",
+            data: {
+              recordId,
+              jobId,
+              storageType: "local",
+              localPath: renderedLocalPath,
+            },
+          };
+        }
+
         try {
           const uploadedVideo = await uploadRemotionResultFileToCos(command, {
             recordId,
@@ -3889,7 +3935,9 @@ async function executeRemotionRender(command: ServiceCommandEnvelope) {
             {
               status: "success",
               progress: 100,
-              message: "视频渲染完成",
+              message: "视频渲染完成（已上传云端 COS）",
+              storageType: "cloud",
+              localPath: uploadedVideo.localPath,
               remotionJobId: jobId,
               remotionVideoUrl: uploadedVideo.url,
               resultUrl: uploadedVideo.url,
@@ -3898,6 +3946,7 @@ async function executeRemotionRender(command: ServiceCommandEnvelope) {
               responseData: {
                 ...payload,
                 ...completedQueuePayload,
+                storageType: "cloud",
                 cosUrl: uploadedVideo.url,
                 cosKey: uploadedVideo.key,
                 localPath: uploadedVideo.localPath,
@@ -3913,6 +3962,7 @@ async function executeRemotionRender(command: ServiceCommandEnvelope) {
             data: {
               recordId,
               jobId,
+              storageType: "cloud",
               videoUrl: uploadedVideo.url,
               localPath: uploadedVideo.localPath,
               cosKey: uploadedVideo.key,

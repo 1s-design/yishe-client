@@ -775,10 +775,13 @@ function buildCtx(
         };
         // 媒体采集（collect_file）落的是「自媒体原料」，允许视频/音频/文档等非图片文件。
         // 图片采集（crawler_material）保持原有 magic bytes + 质量闸门的严格校验，不受影响。
+        const effectiveTarget =
+          options.materialTarget ||
+          (args.params as any)?.materialTarget ||
+          (args.meta as any)?.materialTarget ||
+          "";
         const collectFileTarget =
-          options.materialTarget === "collect_file" ||
-          (args.params as any)?.materialTarget === "collect_file" ||
-          (args.meta as any)?.materialTarget === "collect_file";
+          effectiveTarget === "collect_file" || effectiveTarget === "video_material";
         let buf: Buffer;
         let fetchErr: any = null;
         let curlErr: any = null;
@@ -978,9 +981,11 @@ function buildCtx(
                 category:
                   materialTarget === "collect_file"
                     ? "collect-file"
-                    : materialTarget === "sticker"
-                      ? "sticker"
-                      : "crawler-material",
+                    : materialTarget === "video_material"
+                      ? "video-material"
+                      : materialTarget === "sticker"
+                        ? "sticker"
+                        : "crawler-material",
                 source: options.source || args.sourceId,
                 originUrl,
                 // 图文说明/关键词：优先调用方显式传入，其次复用 item 里源抓到的文本

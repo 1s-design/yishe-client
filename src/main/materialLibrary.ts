@@ -206,15 +206,19 @@ export async function uploadToMaterialLibrary(
   const materialTarget =
     payload?.materialTarget === "collect_file"
       ? "collect_file"
-      : payload?.materialTarget === "sticker"
-        ? "sticker"
-        : "crawler_material";
+      : payload?.materialTarget === "video_material"
+        ? "video_material"
+        : payload?.materialTarget === "sticker"
+          ? "sticker"
+          : "crawler_material";
   const defaultCategory =
     materialTarget === "collect_file"
       ? "collect-file"
-      : materialTarget === "sticker"
-        ? "sticker"
-        : "crawler-material";
+      : materialTarget === "video_material"
+        ? "video-material"
+        : materialTarget === "sticker"
+          ? "sticker"
+          : "crawler-material";
   const rawCategory = String(payload?.category || "").trim();
   const category =
     rawCategory && rawCategory !== "uncategorized" ? rawCategory : defaultCategory;
@@ -225,9 +229,9 @@ export async function uploadToMaterialLibrary(
   let imgWidth = payload?.width ?? 0;
   let imgHeight = payload?.height ?? 0;
   const isSvgFile = /\.(svg|svgz)$/i.test(fileName) || /\.(svg|svgz)$/i.test(localPath);
-  // collect_file（采集文件）按设计支持 image/video/audio/document/other 五类；
+  // collect_file / video_material 均支持 image/video/audio/document/other 任意媒体类型；
   // 非图片资源不需要 sharp 解析出宽高，也不应被图片硬闸拦住。
-  const collectFileTarget = materialTarget === "collect_file";
+  const collectFileTarget = materialTarget === "collect_file" || materialTarget === "video_material";
   const fileNameSuffix = (fileName.split(".").pop() || "").toLowerCase();
   let effectiveSuffix =
     payload?.suffix || (/^[a-z0-9]{1,8}$/.test(fileNameSuffix) ? fileNameSuffix : "jpg");
@@ -442,11 +446,18 @@ export async function uploadToMaterialLibrary(
         meta: commonMeta,
       };
       postData = JSON.stringify({
-        items: [materialTarget === "collect_file" ? { ...importItem, keywords: clean4ByteEmoji(payload?.keywords || "").slice(0, 1000) } : importItem],
+        items: [
+          materialTarget === "collect_file" || materialTarget === "video_material"
+            ? { ...importItem, keywords: clean4ByteEmoji(payload?.keywords || "").slice(0, 1000) }
+            : importItem,
+        ],
       });
-      apiPath = materialTarget === "collect_file"
-        ? `${apiBase}/collect-file/import-from-cos`
-        : `${apiBase}/crawler/material/import-from-cos`;
+      apiPath =
+        materialTarget === "collect_file"
+          ? `${apiBase}/collect-file/import-from-cos`
+          : materialTarget === "video_material"
+            ? `${apiBase}/video-material/import-from-cos`
+            : `${apiBase}/crawler/material/import-from-cos`;
     }
 
     const apiUrl = new URL(apiPath);
