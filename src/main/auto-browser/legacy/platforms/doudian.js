@@ -3,7 +3,7 @@ import path from "path";
 import { getOrCreateBrowser } from "../services/BrowserService.js";
 import { ImageManager } from "../services/ImageManager.js";
 import { PageOperator } from "../services/PageOperator.js";
-import { isShopPlatformLoggedIn } from "./shopLoginFeatures.js";
+import { isShopPlatformLoggedIn, checkShopPlatformLoginState } from "./shopLoginFeatures.js";
 import { logger } from "../utils/logger.js";
 import { resolveStock, resolvePrice } from "../utils/skuRandom.js";
 // 暂不开启主图视频智能成片，保留模块便于后续恢复
@@ -3444,11 +3444,23 @@ export async function publishToDoudian(publishInfo = {}) {
     logger.info(`抖店当前页面: ${page.url()}`);
     logger.info(`抖店当前标题: ${await page.title().catch(() => "")}`);
 
-    if (!(await checkLogin(page))) {
+    const loginState = await checkShopPlatformLoginState(page, "doudian");
+    if (loginState.state !== "logged_in") {
       return {
         success: false,
-        message: "请先登录抖店商家后台",
-        data: { uploaded: 0, requested: targetImages.length },
+        errorCode: loginState.errorCode || undefined,
+        message:
+          loginState.state === "unknown"
+            ? `抖店登录状态暂无法确认(${loginState.reason || "页面加载异常"})`
+            : loginState.errorCode === "RISK_CHECK"
+              ? "抖店触发安全验证，请先完成验证"
+              : "请先登录抖店商家后台",
+        data: {
+          uploaded: 0,
+          requested: targetImages.length,
+          loginState: loginState.state,
+          errorCode: loginState.errorCode || null,
+        },
       };
     }
 

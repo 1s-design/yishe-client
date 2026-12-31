@@ -38,6 +38,7 @@ export interface PublishTaskRuntimeSnapshot {
   progress?: number | null;
   runtime?: Record<string, any> | null;
   error?: string | null;
+  errorCode?: string | null;
 }
 
 type ExecutePublishTaskOptions = {
@@ -728,6 +729,10 @@ export async function executePublishQueueTask(
                 : null,
           runtime: runtime || null,
           error: mappedStatus === "failed" ? failureMessage : null,
+          errorCode:
+            mappedStatus === "failed"
+              ? runtime?.errorCode || runtime?.data?.errorCode || null
+              : null,
         };
         await emitRuntimeUpdate(lastRuntimeSnapshot);
       },
@@ -790,6 +795,8 @@ export async function executePublishQueueTask(
       message: errorMessage,
       currentStep: fallbackStatus === "pending" ? "等待重新调度" : "执行失败",
       error: errorMessage,
+      errorCode:
+        error?.errorCode || error?.data?.errorCode || error?.code || null,
     };
     await emitTerminalRuntimeBestEffort(options, lastRuntimeSnapshot);
     throw error;

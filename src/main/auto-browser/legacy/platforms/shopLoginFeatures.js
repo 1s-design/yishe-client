@@ -573,6 +573,128 @@ export async function runShopPlatformOpenWorkspaceSmallFeature(platformKey, inpu
   }
 }
 
+/**
+ * 平台通用三态登录检测（避免将超时/加载中/断连误判为登录失效）：
+ * - logged_in: 确定已登录
+ * - logged_out: 确定位于登录/安全验证页（携带 errorCode: AUTH_EXPIRED | RISK_CHECK）
+ * - unknown: 页面已关闭、网络异常或检测超时（不应触发环境级熔断）
+ */
+export async function checkShopPlatformLoginState(
+  page,
+  platformKey,
+  options = {},
+) {
+  const normalizedKey = String(platformKey || "").trim();
+  const platformMeta = SHOP_PLATFORM_LOGIN_CONFIG[normalizedKey] || {
+    platformKey: normalizedKey,
+    platformName: normalizedKey,
+    loginUrlMarkers: DEFAULT_LOGIN_URL_MARKERS,
+  };
+
+  if (!page || (typeof page.isClosed === "function" && page.isClosed())) {
+    return {
+      state: "unknown",
+      errorCode: null,
+      reason: "page_closed",
+      url: "",
+    };
+  }
+
+  const riskMarkers = ["bgn_verification", "captcha", "verify", "security/check"];
+  const loginMarkers = Array.isArray(platformMeta.loginUrlMarkers)
+    ? platformMeta.loginUrlMarkers
+    : DEFAULT_LOGIN_URL_MARKERS;
+  const retryCount = Math.max(1, Number(options?.retries ?? 2));
+  const retryDelayMs = Math.max(0, Number(options?.retryDelayMs ?? 1500));
+
+  for (let attempt = 1; attempt <= retryCount; attempt++) {
+    let url = "";
+    try {
+      url = String(page.url() || "");
+    } catch {
+      return {
+        state: "unknown",
+        errorCode: null,
+        reason: "url_read_failed",
+        url: "",
+      };
+    }
+
+    const lowerUrl = url.toLowerCase();
+    if (!lowerUrl || lowerUrl === "about:blank") {
+      if (attempt < retryCount && retryDelayMs > 0) {
+        await page.waitForTimeout(retryDelayMs).catch(() => undefined);
+        continue;
+      }
+      return {
+        state: "unknown",
+        errorCode: null,
+        reason: "blank_page",
+        url,
+      };
+    }
+
+    if (riskMarkers.some((m) => lowerUrl.includes(m))) {
+      return {
+        state: "logged_out",
+        errorCode: "RISK_CHECK",
+        reason: "risk_verification_url",
+        url,
+      };
+    }
+
+    const isLoginUrl = loginMarkers.some((m) => lowerUrl.includes(String(m).toLowerCase()));
+    if (isLoginUrl) {
+      if (attempt < retryCount && retryDelayMs > 0) {
+        await page.waitForTimeout(retryDelayMs).catch(() => undefined);
+        continue;
+      }
+      return {
+        state: "logged_out",
+        errorCode: "AUTH_EXPIRED",
+        reason: "login_url_matched",
+        url,
+      };
+    }
+
+    try {
+      const ok = await isShopPlatformLoggedIn(page, normalizedKey);
+      if (ok) {
+        return {
+          state: "logged_in",
+          errorCode: null,
+          reason: "verified",
+          url,
+        };
+      }
+      if (attempt < retryCount && retryDelayMs > 0) {
+        await page.waitForTimeout(retryDelayMs).catch(() => undefined);
+        continue;
+      }
+      return {
+        state: "logged_out",
+        errorCode: "AUTH_EXPIRED",
+        reason: "login_feature_check_failed",
+        url,
+      };
+    } catch (err) {
+      return {
+        state: "unknown",
+        errorCode: null,
+        reason: err instanceof Error ? err.message : "check_error",
+        url,
+      };
+    }
+  }
+
+  return {
+    state: "unknown",
+    errorCode: null,
+    reason: "inconclusive",
+    url: "",
+  };
+}
+
 export async function runDoudianOpenWorkspaceSmallFeature(
   input = {},
   runtimeOptions = {},
